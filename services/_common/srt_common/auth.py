@@ -14,6 +14,7 @@ from fastapi import Header, Request
 from jwt.algorithms import RSAAlgorithm
 
 from .errors import ProblemError
+from .telemetry import set_telemetry_tenant
 
 _JWKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _JWKS_TTL_SECONDS = 300.0
@@ -125,6 +126,9 @@ async def require_auth(
     else:
         resolved_tenant = token_tenant
 
+    resolved_traceparent = traceparent or getattr(request.state, "traceparent", None)
+    set_telemetry_tenant(resolved_tenant)
+
     return AuthContext(
         user_id=claims.get("srt_user_id", claims["sub"]),
         subject=claims["sub"],
@@ -134,7 +138,7 @@ async def require_auth(
         on_behalf_of_user_id=x_act_as_delegator,
         correlation_id=corr_id,
         raw_token=token,
-        traceparent=traceparent,
+        traceparent=resolved_traceparent,
         tenant_id=resolved_tenant,
         allowed_tenant_ids=allowed_tenants,
         is_service_principal=is_svc,

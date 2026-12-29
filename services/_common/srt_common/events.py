@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -15,6 +16,15 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .rls import tenant_session
+from .telemetry import (
+    SPAN_KIND_CONSUMER,
+    emit_span,
+    get_current_traceparent,
+    parse_or_create_traceparent,
+    record_rmq_message,
+    reset_telemetry_context,
+    set_telemetry_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +101,7 @@ def build_cloudevent(
         "time": datetime.now(timezone.utc).isoformat(),
         "datacontenttype": "application/json",
         "srtcorrelationid": correlation_id,
-        "srttraceparent": traceparent,
+        "srttraceparent": traceparent if traceparent is not None else get_current_traceparent(),
         "srtactorid": actor_user_id,
         "srtonbehalfof": on_behalf_of,
         "srtorgid": org_id,
@@ -260,29 +270,73 @@ async def run_rmq_consumer(
                         event_id = envelope["id"]
                         routing_key = message.routing_key or envelope.get("type", "unknown")
                         tenant_id = envelope.get("srttenantid") or os.getenv("DEFAULT_TENANT_ID", "00000000-0000-4000-9000-000000000001")
-                        async with tenant_session(session_factory, tenant_id) as session:
-                            inserted = await session.execute(
-                                text(
-                                    """
-                                    INSERT INTO inbox_processed_events (event_id, routing_key, consumer_name, tenant_id)
-                                    VALUES (:event_id, :routing_key, :consumer_name, CAST(:tenant_id AS UUID))
-                                    ON CONFLICT (event_id) DO NOTHING
-                                    RETURNING event_id
-                                    """
-                                ),
-                                {
-                                    "event_id": event_id,
-                                    "routing_key": routing_key,
-                                    "consumer_name": consumer_name,
-                                    "tenant_id": tenant_id,
+                        corr_id = envelope.get("srtcorrelationid") or ""
+                        trace_id, parent_span_id, span_id, flags, span_tp = parse_or_create_traceparent(
+                            envelope.get("srttraceparent")
+                        )
+                        tokens = set_telemetry_context(
+                            traceparent=span_tp,
+                            tenant_id=tenant_id,
+                            correlation_id=corr_id or None,
+                        )
+                        start_mono = time.perf_counter()
+                        start_ns = time.time_ns()
+                        outcome = "ok"
+                        err_msg = ""
+                        try:
+                            async with tenant_session(session_factory, tenant_id) as session:
+                                inserted = await session.execute(
+                                    text(
+                                        """
+                                        INSERT INTO inbox_processed_events (event_id, routing_key, consumer_name, tenant_id)
+                                        VALUES (:event_id, :routing_key, :consumer_name, CAST(:tenant_id AS UUID))
+                                        ON CONFLICT (event_id) DO NOTHING
+                                        RETURNING event_id
+                                        """
+                                    ),
+                                    {
+                                        "event_id": event_id,
+                                        "routing_key": routing_key,
+                                        "consumer_name": consumer_name,
+                                        "tenant_id": tenant_id,
+                                    },
+                                )
+                                if inserted.fetchone() is None:
+                                    outcome = "duplicate"
+                                    await message.ack()
+                                    continue
+                                await handler(envelope, session)
+                                await session.commit()
+                            await message.ack()
+                        except Exception as inner_exc:
+                            outcome = "error"
+                            err_msg = str(inner_exc)
+                            raise
+                        finally:
+                            record_rmq_message(consumer_name, routing_key, outcome, time.perf_counter() - start_mono)
+                            emit_span(
+                                name=f"RMQ {routing_key}",
+                                trace_id=trace_id,
+                                span_id=span_id,
+                                parent_span_id=parent_span_id,
+                                flags=flags,
+                                kind=SPAN_KIND_CONSUMER,
+                                start_time_ns=start_ns,
+                                end_time_ns=time.time_ns(),
+                                attributes={
+                                    "messaging.system": "rabbitmq",
+                                    "messaging.destination.name": EXCHANGE_NAME,
+                                    "messaging.rabbitmq.destination.routing_key": routing_key,
+                                    "messaging.consumer.group.name": consumer_name,
+                                    "messaging.message.id": event_id,
+                                    "srt.tenant_id": tenant_id,
+                                    "srt.correlation_id": corr_id or None,
+                                    "srt.outcome": outcome,
                                 },
+                                error=outcome == "error",
+                                error_message=err_msg,
                             )
-                            if inserted.fetchone() is None:
-                                await message.ack()
-                                continue
-                            await handler(envelope, session)
-                            await session.commit()
-                        await message.ack()
+                            reset_telemetry_context(tokens)
                     except Exception as exc:
                         logger.exception("Consumer %s failed on message: %s", consumer_name, exc)
                         await message.nack(requeue=False)

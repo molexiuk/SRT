@@ -146,5 +146,61 @@ class TestSecurityPrimitives(unittest.TestCase):
         self.assertEqual(schema["properties"]["srttenantid"]["format"], "uuid")
 
 
+class TestTelemetryTraceContext(unittest.TestCase):
+    def test_parse_create_and_child_traceparent(self) -> None:
+        import importlib.util
+        import types
+        from unittest import mock
+
+        # Load telemetry without requiring fastapi in host Python stdlib test env
+        fake_fastapi = types.ModuleType("fastapi")
+        fake_fastapi.FastAPI = object
+        fake_responses = types.ModuleType("fastapi.responses")
+        fake_responses.PlainTextResponse = object
+
+        spec = importlib.util.spec_from_file_location(
+            "srt_telemetry_test",
+            ROOT / "services" / "_common" / "srt_common" / "telemetry.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"fastapi": fake_fastapi, "fastapi.responses": fake_responses}):
+            spec.loader.exec_module(mod)
+
+        incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        tid, psid, sid, flags, child_tp = mod.parse_or_create_traceparent(incoming)
+        self.assertEqual(tid, "4bf92f3577b34da6a3ce929d0e0e4736")
+        self.assertEqual(psid, "00f067aa0ba902b7")
+        self.assertNotEqual(sid, psid)
+        self.assertEqual(flags, "01")
+        self.assertTrue(child_tp.startswith(f"00-{tid}-{sid}-01"))
+
+        # Reject invalid / all-zero traceparent and mint fresh valid one
+        self.assertIsNone(mod.parse_traceparent("00-" + "0" * 32 + "-00f067aa0ba902b7-01"))
+        self.assertIsNone(mod.parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+        self.assertIsNone(mod.parse_traceparent("not-a-traceparent"))
+        fresh_tid, fresh_psid, _, _, fresh_tp = mod.parse_or_create_traceparent("bad")
+        self.assertIsNone(fresh_psid)
+        self.assertEqual(len(fresh_tid), 32)
+        self.assertEqual(mod.extract_trace_id(fresh_tp), fresh_tid)
+
+        # Metrics rendering outputs valid Prometheus exposition
+        mod.record_http_request("GET", "/v1/requests/{id}", 200, 0.042)
+        prom = mod.render_prometheus_metrics()
+        self.assertIn("srt_http_requests_total", prom)
+        self.assertIn('status_class="2xx"', prom)
+        self.assertIn("srt_http_request_duration_seconds_bucket", prom)
+
+        # Contextvar child header propagation
+        tokens = mod.set_telemetry_context(traceparent=incoming, tenant_id="t1", correlation_id="c1")
+        try:
+            self.assertEqual(mod.get_current_traceparent(), incoming)
+            next_tp = mod.new_child_traceparent(mod.get_current_traceparent())
+            self.assertEqual(mod.extract_trace_id(next_tp), tid)
+        finally:
+            mod.reset_telemetry_context(tokens)
+        self.assertIsNone(mod.get_current_traceparent())
+
+
 if __name__ == "__main__":
     unittest.main()

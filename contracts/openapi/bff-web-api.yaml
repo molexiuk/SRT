@@ -572,7 +572,7 @@ paths:
         - { name: token, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Minimal upload prompt }
-        "410": { description: Expired, consumed, or revoked }
+        "410": { description: "Expired, consumed, or revoked" }
   /public-upload/{token}/upload:
     post:
       tags: [Documents]
@@ -582,7 +582,7 @@ paths:
         - { name: token, in: path, required: true, schema: { type: string } }
       responses:
         "201": { description: Upload intent returned }
-        "410": { description: Expired, consumed, or revoked }
+        "410": { description: "Expired, consumed, or revoked" }
 
   /notifications:
     get:

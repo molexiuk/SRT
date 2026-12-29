@@ -8,6 +8,7 @@ import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import Fastify from "fastify";
 import { PORT } from "./config.js";
+import { installBffTelemetry } from "./lib/telemetry.js";
 import { auditRoutes } from "./routes/audit.js";
 import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
@@ -21,6 +22,8 @@ import { requestRoutes } from "./routes/requests.js";
 import { taskRoutes } from "./routes/tasks.js";
 
 const app = Fastify({ logger: true });
+
+installBffTelemetry(app);
 
 await app.register(cookie);
 await app.register(cors, { origin: true, credentials: true });

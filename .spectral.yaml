@@ -8,5 +8,11 @@ rules:
   operation-operationId: off
   operation-description: off
   oas3-unused-component: warn
-  asyncapi-document-default-content-type: error
+  asyncapi-document-default-content-type:
+    description: AsyncAPI document must define a defaultContentType.
+    severity: error
+    given: "$[?(@.asyncapi)]"
+    then:
+      field: defaultContentType
+      function: truthy
   asyncapi-info-description: error

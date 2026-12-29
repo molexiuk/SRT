@@ -8,6 +8,7 @@ import httpx
 
 from srt_common.auth import AuthContext
 from srt_common.errors import ProblemError
+from srt_common.telemetry import get_current_traceparent, new_child_traceparent
 
 from app.config import CATALOG_URL, CUSTOMER_URL
 
@@ -17,6 +18,7 @@ def _auth_headers(ctx: AuthContext) -> dict[str, str]:
         "Authorization": f"Bearer {ctx.raw_token}",
         "X-Correlation-Id": ctx.correlation_id,
         "X-Tenant-Id": ctx.tenant_id,
+        "traceparent": new_child_traceparent(ctx.traceparent or get_current_traceparent()),
     }
 
 

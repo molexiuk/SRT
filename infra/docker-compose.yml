@@ -16,6 +16,7 @@ x-python-common-env: &python-env
   PRODUCT_URL: http://product-service:8110
   RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
   REDIS_URL: redis://redis:6379/0
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   PYTHONPATH: /app:/common
 
 services:
@@ -376,6 +377,7 @@ services:
       OIDC_CLIENT_SECRET: dev_bff_secret_change_in_prod
       COOKIE_SECURE: "false"
       PUBLIC_APP_BASE_URL: http://localhost:8088
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     depends_on:
       redis: { condition: service_healthy }
       identity-auth-service: { condition: service_started }
@@ -423,6 +425,20 @@ services:
       timeout: 5s
       retries: 3
     networks: [edge_net]
+
+  # ---------------------------------------------------------------------------
+  # Optional Observability Profile (enable with --profile observability
+  # and OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318)
+  # ---------------------------------------------------------------------------
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
+    networks: [internal_net, edge_net]
 
 volumes:
   postgres_data:

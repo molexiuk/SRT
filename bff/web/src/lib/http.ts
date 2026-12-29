@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { PUBLIC_UPLOAD_RATE_LIMIT, PUBLIC_UPLOAD_RATE_WINDOW_SEC } from "../config.js";
 import { redis } from "./redis.js";
+import { getCurrentCorrelationId, startClientSpan } from "./telemetry.js";
 
 export interface SessionData {
   userId: string;
@@ -35,18 +36,29 @@ export async function downstream(
   url: string,
   sess: SessionData | null,
   init: RequestInit = {},
-  corrId = crypto.randomUUID(),
+  corrId?: string,
 ): Promise<{ status: number; body: any; etag: string | null }> {
+  const resolvedCorrId = corrId ?? getCurrentCorrelationId() ?? crypto.randomUUID();
+  const method = (init.method ?? "GET").toUpperCase();
+  const span = startClientSpan(url, method);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "X-Correlation-Id": corrId,
+    "X-Correlation-Id": resolvedCorrId,
+    traceparent: span.traceparent,
     ...(init.headers as Record<string, string> | undefined),
   };
   if (sess) {
     headers["Authorization"] = `Bearer ${sess.accessToken}`;
     if (sess.tenantId) headers["X-Tenant-Id"] = sess.tenantId;
   }
-  const resp = await fetch(url, { ...init, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, headers });
+  } catch (err) {
+    span.finish(599, err);
+    throw err;
+  }
+  span.finish(resp.status);
   const text = await resp.text();
   let parsed: any = null;
   try {

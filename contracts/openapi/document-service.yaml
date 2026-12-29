@@ -101,7 +101,7 @@ paths:
                   downloadUrl: { type: string, format: uri }
                   expiresAt: { type: string, format: date-time }
         "404": { description: Not found or barrier restricted }
-        "423": { description: File locked (PENDING_SCAN, SCAN_FAILED, or QUARANTINED) }
+        "423": { description: "File locked (PENDING_SCAN, SCAN_FAILED, or QUARANTINED)" }
 
   /documents/{documentId}/verify:
     post:
@@ -216,7 +216,7 @@ paths:
       responses:
         "200":
           description: Minimal prompt (reference number, requested document labels, size/MIME limits)
-        "410": { description: Link expired, consumed, or revoked }
+        "410": { description: "Link expired, consumed, or revoked" }
   /public-upload/{token}/intent:
     post:
       tags: [Documents]
@@ -239,7 +239,7 @@ paths:
                 sha256Hex: { type: string, pattern: "^[a-f0-9]{64}$" }
       responses:
         "201": { description: Pre-signed upload URL }
-        "410": { description: Link expired, consumed, or revoked }
+        "410": { description: "Link expired, consumed, or revoked" }
   /public-upload/{token}/complete:
     post:
       tags: [Documents]
@@ -258,7 +258,7 @@ paths:
                 documentId: { type: string, format: uuid }
       responses:
         "200": { description: Upload accepted for scanning }
-        "410": { description: Link expired, consumed, or revoked }
+        "410": { description: "Link expired, consumed, or revoked" }
 components:
   securitySchemes:
     bearerAuth:

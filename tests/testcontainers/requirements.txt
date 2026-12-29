@@ -1,0 +1,11 @@
+pytest>=8.3,<9
+pytest-asyncio>=0.24,<1
+testcontainers[postgres,redis,rabbitmq]>=4.9,<5
+sqlalchemy[asyncio]>=2.0.36,<2.1
+asyncpg>=0.30,<1
+psycopg2-binary>=2.9.10,<3
+alembic>=1.14.1,<2
+redis>=5.2.1,<6
+aio-pika>=9.5.4,<10
+jsonschema>=4.23,<5
+referencing>=0.35,<1

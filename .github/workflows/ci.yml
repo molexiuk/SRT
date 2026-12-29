@@ -49,6 +49,73 @@ jobs:
           npm --prefix frontend/web ci
           npm --prefix frontend/web run build
 
+  oasdiff-breaking:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check OpenAPI specs for breaking changes (oasdiff)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="origin/$BASE_BRANCH"
+          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE_SHA" ]; then
+            echo "Initial push — no base commit to diff against; skipping oasdiff."
+            exit 0
+          else
+            BASE_REF="$BEFORE_SHA"
+          fi
+
+          if ! git rev-parse --verify "$BASE_REF^{commit}" >/dev/null 2>&1; then
+            echo "Base ref $BASE_REF not found; skipping oasdiff."
+            exit 0
+          fi
+
+          BASE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$BASE_DIR"' EXIT
+          FAILED=0
+          for spec in contracts/openapi/*.yaml; do
+            name="$(basename "$spec")"
+            if ! git cat-file -e "$BASE_REF:$spec" 2>/dev/null; then
+              echo "New spec (not in $BASE_REF), skipping: $spec"
+              continue
+            fi
+            git show "$BASE_REF:$spec" > "$BASE_DIR/$name"
+            if git diff --quiet "$BASE_REF" -- "$spec"; then
+              echo "Unchanged: $spec"
+              continue
+            fi
+            echo "Checking breaking changes in $spec vs $BASE_REF..."
+            if ! docker run --rm \
+              -v "$PWD:/repo:ro" \
+              -v "$BASE_DIR:/base:ro" \
+              tufin/oasdiff breaking --fail-on ERR "/base/$name" "/repo/$spec"; then
+              FAILED=1
+            fi
+          done
+          exit "$FAILED"
+
+  testcontainers:
+    runs-on: ubuntu-latest
+    needs: contracts-and-lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Testcontainers dependencies
+        run: pip install --no-cache-dir -r tests/testcontainers/requirements.txt
+
+      - name: Run ephemeral Postgres/Redis/RabbitMQ Testcontainers suite
+        run: pytest -c tests/testcontainers/pytest.ini tests/testcontainers
+
   rls-and-multitenancy:
     runs-on: ubuntu-latest
     needs: contracts-and-lint

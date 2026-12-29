@@ -9,6 +9,7 @@ import httpx
 
 from .auth import AuthContext
 from .errors import ProblemError
+from .telemetry import get_current_traceparent, new_child_traceparent
 
 
 class EntitlementClient:
@@ -20,9 +21,8 @@ class EntitlementClient:
             "Authorization": f"Bearer {ctx.raw_token}",
             "X-Correlation-Id": ctx.correlation_id,
             "X-Tenant-Id": ctx.tenant_id,
+            "traceparent": new_child_traceparent(ctx.traceparent or get_current_traceparent()),
         }
-        if ctx.traceparent:
-            h["traceparent"] = ctx.traceparent
         return h
 
     async def check(

@@ -47,7 +47,7 @@ paths:
       responses:
         "201": { description: Created customer }
         "403": { description: Missing customer:record:write }
-        "409": { description: Duplicate customerCode, LEI, or externalRef }
+        "409": { description: "Duplicate customerCode, LEI, or externalRef" }
   /v1/customers/{customerIdOrCode}:
     get:
       summary: Get customer detail with contacts, accounts, and master-system references
@@ -66,17 +66,23 @@ paths:
   /v1/customers/{customerId}/contacts:
     post:
       summary: Add authorized contact
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "201": { description: Created contact }
   /v1/customers/{customerId}/external-refs:
     post:
       summary: Link a master-system reference to a customer
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "201": { description: Linked external reference }
         "409": { description: Duplicate master-system reference }
   /v1/customers/{customerId}/hydrate:
     post:
       summary: Pull/refresh customer record status via master-system adapter port
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200": { description: Hydration / sync status }
   /v1/accounts/lookup:
@@ -102,14 +108,20 @@ paths:
   /v1/accounts/{accountIdOrCode}:
     get:
       summary: Get account detail with owner summary and master-system references
+      parameters:
+        - { name: accountIdOrCode, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Account detail }
     patch:
       summary: Update account fields
+      parameters:
+        - { name: accountIdOrCode, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Updated account }
   /v1/accounts/{accountId}/external-refs:
     post:
       summary: Link a master-system reference to an account
+      parameters:
+        - { name: accountId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "201": { description: Linked external reference }
