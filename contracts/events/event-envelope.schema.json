@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://srt.bank.example/schemas/event-envelope.schema.json",
+  "title": "SRT CloudEvents v1.0 Envelope",
+  "description": "Canonical async event envelope published to RabbitMQ topic exchange `srt.events.v1` via transactional outbox.",
+  "type": "object",
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "subject",
+    "time",
+    "datacontenttype",
+    "srtcorrelationid",
+    "srtactorid",
+    "srttenantid",
+    "srtsensitivity",
+    "srtbarriertags",
+    "srtaggregateversion",
+    "data"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "id": { "type": "string", "format": "uuid" },
+    "source": {
+      "type": "string",
+      "pattern": "^urn:srt:[a-z0-9-]+$",
+      "examples": ["urn:srt:request-service", "urn:srt:workflow-task-service"]
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z]+\\.[a-z_]+\\.[a-z_]+\\.v[0-9]+$",
+      "examples": ["request.case.reassigned.v1", "document.file.verified.v1"]
+    },
+    "subject": {
+      "type": "string",
+      "examples": ["request/0194b8e2-1111-7000-8000-000000000001"]
+    },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "const": "application/json" },
+    "srtcorrelationid": { "type": "string", "format": "uuid" },
+    "srttraceparent": { "type": ["string", "null"] },
+    "srtactorid": { "type": "string", "format": "uuid" },
+    "srtonbehalfof": { "type": ["string", "null"], "format": "uuid" },
+    "srtorgid": { "type": ["string", "null"], "format": "uuid" },
+    "srttenantid": { "type": "string", "format": "uuid" },
+    "srtsensitivity": {
+      "type": "string",
+      "enum": ["PUBLIC_INTERNAL", "CONFIDENTIAL", "RESTRICTED_MNPI", "PII_SENSITIVE"]
+    },
+    "srtbarriertags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "srtaggregateversion": { "type": "integer", "minimum": 1 },
+    "data": {
+      "type": "object",
+      "description": "Thin domain payload — avoid embedding raw PII or MNPI documents."
+    }
+  }
+}

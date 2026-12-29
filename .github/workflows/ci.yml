@@ -1,0 +1,69 @@
+name: SRT CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  contracts-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python schema validators
+        run: pip install --no-cache-dir jsonschema referencing pyyaml
+
+      - name: Compile Python services
+        run: python -m compileall -q services
+
+      - name: Run Python unit & JSON Schema Draft 2020-12 contract tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run TypeScript golden AST vector tests
+        run: node tests/test_ast_ts.mjs
+
+      - name: Lint OpenAPI 3.1 & AsyncAPI 3.0 contracts with Spectral
+        run: |
+          npx --yes @stoplight/spectral-cli lint \
+            --ruleset .spectral.yaml \
+            --fail-severity error \
+            contracts/openapi/*.yaml contracts/events/asyncapi.yaml
+
+      - name: Build BFF (TypeScript)
+        run: |
+          npm --prefix bff/web ci
+          npm --prefix bff/web run build
+
+      - name: Build Web SPA (React + Vite)
+        run: |
+          npm --prefix frontend/web ci
+          npm --prefix frontend/web run build
+
+  rls-and-multitenancy:
+    runs-on: ubuntu-latest
+    needs: contracts-and-lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Boot SRT Compose stack
+        run: docker compose -f infra/docker-compose.yml up -d --build --wait
+
+      - name: Verify fail-closed PostgreSQL RLS across all 10 DBs
+        run: docker exec -i srt-platform-org-entitlement-service-1 python - < tests/integration/verify_rls_live.py
+
+      - name: Verify cross-tenant isolation across all services, Redis, S3, and SSE
+        run: docker exec -i srt-platform-org-entitlement-service-1 python - < tests/integration/test_multitenancy_isolation.py
+
+      - name: Tear down Compose stack
+        if: always()
+        run: docker compose -f infra/docker-compose.yml down -v

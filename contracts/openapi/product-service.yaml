@@ -1,0 +1,99 @@
+openapi: 3.1.0
+info:
+  title: SRT Product Service API
+  version: 1.0.0
+  description: Asset classes, CIB & Capital Markets products, settlement/CCP defaults, and lookup API.
+servers:
+  - url: http://product-service:8110
+paths:
+  /health/ready:
+    get:
+      summary: Readiness probe
+      responses:
+        "200": { description: Service ready }
+  /v1/asset-classes:
+    get:
+      summary: List active asset classes
+      responses:
+        "200": { description: Asset classes }
+        "403": { description: Missing product:record:read }
+  /v1/products/lookup:
+    get:
+      summary: Search active products in canonical lookup format
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: assetClass, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 50 } }
+      responses:
+        "200": { description: Lookup items }
+  /v1/products:
+    get:
+      summary: List products
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: assetClass, in: query, schema: { type: string } }
+        - { name: requestTypeCode, in: query, schema: { type: string } }
+        - { name: active, in: query, schema: { type: boolean } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+      responses:
+        "200": { description: Product list }
+        "403": { description: Missing product:record:read }
+    post:
+      summary: Create product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateProductCmd" }
+      responses:
+        "201": { description: Created product }
+        "403": { description: Missing product:record:write }
+        "409": { description: Duplicate productCode or invalid assetClassCode }
+  /v1/products/{productIdOrCode}:
+    get:
+      summary: Get product detail
+      parameters:
+        - { name: productIdOrCode, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Product detail }
+        "404": { description: Not found }
+    patch:
+      summary: Update product fields
+      parameters:
+        - { name: productIdOrCode, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PatchProductCmd" }
+      responses:
+        "200": { description: Updated product }
+        "404": { description: Not found }
+components:
+  schemas:
+    CreateProductCmd:
+      type: object
+      additionalProperties: false
+      required: [productCode, name, assetClassCode]
+      properties:
+        productCode: { type: string }
+        name: { type: string }
+        assetClassCode: { type: string }
+        settlementCycle: { type: string, enum: [T+0, T+1, T+2, T+3, SPOT] }
+        defaultSettlementVenue: { type: string, nullable: true }
+        defaultCcpVenue: { type: string, nullable: true }
+        defaultCalendarCode: { type: string }
+        supportedRequestTypes: { type: array, items: { type: string } }
+        defaultSensitivityTier: { type: string, enum: [PUBLIC_INTERNAL, CONFIDENTIAL, RESTRICTED_MNPI, PII_SENSITIVE] }
+        defaultBarrierTags: { type: array, items: { type: string } }
+    PatchProductCmd:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        settlementCycle: { type: string, enum: [T+0, T+1, T+2, T+3, SPOT] }
+        defaultSettlementVenue: { type: string, nullable: true }
+        defaultCcpVenue: { type: string, nullable: true }
+        defaultCalendarCode: { type: string }
+        supportedRequestTypes: { type: array, items: { type: string } }
+        active: { type: boolean }

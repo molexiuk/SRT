@@ -1,0 +1,150 @@
+openapi: 3.1.0
+info:
+  title: Audit Service API (Immutable Compliance Trail)
+  version: 1.0.0
+  description: |
+    Append-only, hash-chained compliance and regulatory audit log (7-year retention,
+    MiFID II / SEC 17a-4 / SOX readiness). Ingests every domain & security event from
+    RabbitMQ (`#` binding) plus direct synchronous fallback hooks for critical security
+    denials. Strictly read-only via HTTP; no UPDATE or DELETE endpoints exist.
+servers:
+  - url: http://audit-service:8108/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: AuditQuery
+  - name: Integrity
+  - name: SecurityIngest
+paths:
+  /audit/events:
+    get:
+      tags: [AuditQuery]
+      summary: Search immutable audit entries (requires audit:log:read; barrier-filtered unless break-glass)
+      parameters:
+        - { name: requestId, in: query, schema: { type: string, format: uuid } }
+        - { name: resourceType, in: query, schema: { type: string } }
+        - { name: resourceId, in: query, schema: { type: string } }
+        - { name: actorUserId, in: query, schema: { type: string, format: uuid } }
+        - { name: eventType, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { type: string, enum: [ALLOW, DENY, SUCCESS, FAILURE] } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        "200":
+          description: Immutable audit events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+                  nextCursor: { type: string, nullable: true }
+        "403": { description: Missing audit:log:read permission }
+
+  /audit/exports:
+    post:
+      tags: [AuditQuery]
+      summary: Create regulatory export job (JSONL/CSV/Parquet) signed with manifest SHA-256
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to, format, regulatoryJustification]
+              properties:
+                from: { type: string, format: date-time }
+                to: { type: string, format: date-time }
+                format: { type: string, enum: [JSONL, CSV, PARQUET] }
+                requestId: { type: string, format: uuid }
+                regulatoryJustification: { type: string, minLength: 15 }
+      responses:
+        "202":
+          description: Export job queued (produces audited export artifact)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exportJobId: { type: string, format: uuid }
+
+  /audit/security-denials:
+    post:
+      tags: [SecurityIngest]
+      summary: Internal sync fallback append for high-sensitivity authorization/barrier denials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [actorUserId, permission, resourceType, reasonCode, correlationId]
+              properties:
+                actorUserId: { type: string, format: uuid }
+                onBehalfOfUserId: { type: string, format: uuid, nullable: true }
+                permission: { type: string }
+                resourceType: { type: string }
+                resourceId: { type: string }
+                reasonCode: { type: string }
+                correlationId: { type: string, format: uuid }
+                sourceService: { type: string }
+      responses:
+        "201": { description: Appended }
+
+  /audit/integrity/verify:
+    post:
+      tags: [Integrity]
+      summary: Recompute SHA-256 hash chain for a monthly partition to verify tamper-evidence
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partitionMonth]
+              properties:
+                partitionMonth: { type: string, pattern: "^[0-9]{4}-[0-9]{2}$", examples: ["2026-12"] }
+      responses:
+        "200":
+          description: Verification outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [partitionMonth, valid, checkedEntries]
+                properties:
+                  partitionMonth: { type: string }
+                  valid: { type: boolean }
+                  checkedEntries: { type: integer }
+                  firstBrokenEntryId: { type: string, format: uuid, nullable: true }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    AuditEntry:
+      type: object
+      required: [id, sequenceNo, eventId, eventType, sourceService, actorUserId, resourceType, outcome, occurredAt, prevEntryHash, entryHash]
+      properties:
+        id: { type: string, format: uuid }
+        sequenceNo: { type: integer }
+        eventId: { type: string, format: uuid }
+        eventType: { type: string }
+        sourceService: { type: string }
+        actorUserId: { type: string, format: uuid }
+        onBehalfOfUserId: { type: string, format: uuid, nullable: true }
+        actorOrgId: { type: string, format: uuid, nullable: true }
+        resourceType: { type: string }
+        resourceId: { type: string }
+        outcome: { type: string, enum: [ALLOW, DENY, SUCCESS, FAILURE] }
+        sensitivityTier: { type: string }
+        barrierTags: { type: array, items: { type: string } }
+        diffSummary: { type: object, additionalProperties: true, description: "Redacted field diffs for PII/MNPI" }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        prevEntryHash: { type: string }
+        entryHash: { type: string }

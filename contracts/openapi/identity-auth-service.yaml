@@ -1,0 +1,169 @@
+openapi: 3.1.0
+info:
+  title: Identity & Auth Service API (Swappable OIDC/JWT Provider)
+  version: 1.0.0
+  description: |
+    Lightweight OIDC/OAuth2 provider for local/dev environments with pre-seeded CIB & Capital Markets
+    personas. Implements standard OIDC Discovery, PKCE Authorization Code, Token Exchange (RFC 8693),
+    and RS256 JWKS so replacing it with Microsoft Entra ID, Okta, PingFederate, or Keycloak requires
+    only environment configuration changes.
+servers:
+  - url: http://identity-auth-service:8101
+    description: Internal Service Network
+tags:
+  - name: OIDC
+  - name: DevPersonas
+  - name: Health
+paths:
+  /.well-known/openid-configuration:
+    get:
+      tags: [OIDC]
+      summary: Standard OIDC discovery metadata
+      responses:
+        "200":
+          description: Discovery document
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issuer, authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint]
+                properties:
+                  issuer: { type: string, format: uri }
+                  authorization_endpoint: { type: string, format: uri }
+                  token_endpoint: { type: string, format: uri }
+                  jwks_uri: { type: string, format: uri }
+                  userinfo_endpoint: { type: string, format: uri }
+                  id_token_signing_alg_values_supported: { type: array, items: { type: string } }
+  /oauth/authorize:
+    get:
+      tags: [OIDC]
+      summary: OAuth2 Authorization Code + PKCE endpoint
+      parameters:
+        - { name: response_type, in: query, required: true, schema: { type: string, const: code } }
+        - { name: client_id, in: query, required: true, schema: { type: string } }
+        - { name: redirect_uri, in: query, required: true, schema: { type: string, format: uri } }
+        - { name: scope, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge_method, in: query, required: true, schema: { type: string, const: S256 } }
+      responses:
+        "302": { description: Redirect with authorization code or login screen }
+  /oauth/token:
+    post:
+      tags: [OIDC]
+      summary: Issue access/ID/refresh tokens or perform RFC 8693 on-behalf-of token exchange
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type:
+                  type: string
+                  enum:
+                    - authorization_code
+                    - refresh_token
+                    - client_credentials
+                    - urn:ietf:params:oauth:grant-type:token-exchange
+                code: { type: string }
+                code_verifier: { type: string }
+                redirect_uri: { type: string }
+                refresh_token: { type: string }
+                subject_token: { type: string }
+                subject_token_type: { type: string }
+                audience: { type: string }
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        "200":
+          description: Issued token bundle (downstream OBO JWTs capped at 300s TTL)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "400": { description: Invalid grant or PKCE failure }
+  /oauth/jwks.json:
+    get:
+      tags: [OIDC]
+      summary: Public RS256/ES256 signing keys (supports zero-downtime key rotation via kid)
+      responses:
+        "200":
+          description: JWK Set
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys: { type: array, items: { type: object, additionalProperties: true } }
+  /oauth/userinfo:
+    get:
+      tags: [OIDC]
+      summary: Canonical user claims for authenticated bearer token
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User claims
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sub, email, name]
+                properties:
+                  sub: { type: string }
+                  email: { type: string, format: email }
+                  name: { type: string }
+                  employee_id: { type: string }
+                  idp_groups: { type: array, items: { type: string } }
+  /dev/personas:
+    get:
+      tags: [DevPersonas]
+      summary: List pre-seeded CIB/Capital Markets personas (APP_ENV=local|dev ONLY)
+      responses:
+        "200": { description: Available dev personas }
+        "404": { description: Disabled in staging/production }
+  /dev/personas/login:
+    post:
+      tags: [DevPersonas]
+      summary: Issue short-lived authorization code for a seeded persona (APP_ENV=local|dev ONLY)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personaId]
+              properties:
+                personaId: { type: string }
+      responses:
+        "200":
+          description: Dev token bundle
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "404": { description: Disabled in staging/production }
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      responses:
+        "200": { description: Service ready }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token: { type: string }
+        id_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, const: Bearer }
+        expires_in: { type: integer, examples: [300] }
+        scope: { type: string }

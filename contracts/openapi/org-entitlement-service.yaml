@@ -1,0 +1,314 @@
+openapi: 3.1.0
+info:
+  title: Org & Entitlement Service API (PDP)
+  version: 1.0.0
+  description: |
+    Authoritative Policy Decision Point (PDP) and organizational hierarchy owner.
+    Manages legal entities, regions, divisions, desks, teams, work queues, memberships,
+    RBAC/ABAC roles, time-boxed delegations, and Information Barriers (Chinese Walls).
+    All microservices enforce entitlements on every API call via `/v1/authz/*` (cached with
+    event-driven invalidation and policy epoch bumping; fail-closed on outage).
+servers:
+  - url: http://org-entitlement-service:8102/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Authorization
+  - name: OrgHierarchy
+  - name: Queues
+  - name: RolesAndMemberships
+  - name: Barriers
+  - name: Delegations
+paths:
+  /authz/check:
+    post:
+      tags: [Authorization]
+      summary: Single fine-grained authorization decision (RBAC + ABAC + Org + Barrier + SoD)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthzCheckRequest" }
+      responses:
+        "200":
+          description: Deterministic ALLOW/DENY decision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthzCheckResponse" }
+  /authz/batch-check:
+    post:
+      tags: [Authorization]
+      summary: Batch evaluate up to 100 actions/resources in one round-trip (used by BFF & UI hints)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [checks]
+              properties:
+                checks:
+                  type: array
+                  maxItems: 100
+                  items: { $ref: "#/components/schemas/AuthzCheckRequest" }
+      responses:
+        "200":
+          description: Ordered list of decisions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuthzCheckResponse" }
+  /authz/query-scope:
+    post:
+      tags: [Authorization]
+      summary: Return SQL-compilable org/queue/product/barrier filter predicates for list queries
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [actorUserId, permission]
+              properties:
+                actorUserId: { type: string, format: uuid }
+                onBehalfOfUserId: { type: string, format: uuid, nullable: true }
+                permission: { type: string, examples: ["request:case:read"] }
+                resourceType: { type: string, enum: [REQUEST, TASK, DOCUMENT, AUDIT], default: REQUEST }
+      responses:
+        "200":
+          description: Structured visibility scope compiled directly into SQL WHERE clauses
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueryScopeResponse" }
+  /authz/target-queue-compatibility:
+    post:
+      tags: [Authorization]
+      summary: Validate cross-team reassignment eligibility & Information Barrier compatibility
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [actorUserId, targetQueueId, resourceBarrierTags, sensitivityTier]
+              properties:
+                actorUserId: { type: string, format: uuid }
+                targetQueueId: { type: string, format: uuid }
+                resourceBarrierTags: { type: array, items: { type: string } }
+                sensitivityTier: { type: string, enum: [PUBLIC_INTERNAL, CONFIDENTIAL, RESTRICTED_MNPI, PII_SENSITIVE] }
+      responses:
+        "200":
+          description: Compatibility assessment
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [compatible, acceptanceMode, policyEpoch]
+                properties:
+                  compatible: { type: boolean }
+                  reasonCode: { type: string, nullable: true }
+                  acceptanceMode: { type: string, enum: [DIRECT, ACCEPT_REQUIRED] }
+                  targetTeamId: { type: string, format: uuid }
+                  targetOrgId: { type: string, format: uuid }
+                  policyEpoch: { type: integer }
+
+  /users/{userId}/profile:
+    get:
+      tags: [OrgHierarchy]
+      summary: User directory profile, org unit, teams, queues, permissions, active delegations
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: User entitlement profile }
+  /org-units:
+    get:
+      tags: [OrgHierarchy]
+      summary: Fetch org hierarchy tree / subtree
+      parameters:
+        - { name: rootId, in: query, schema: { type: string, format: uuid } }
+        - { name: nodeType, in: query, schema: { type: string, enum: [GROUP, REGION, LEGAL_ENTITY, DIVISION, DEPARTMENT, DESK, TEAM] } }
+      responses:
+        "200": { description: Org units list }
+    post:
+      tags: [OrgHierarchy]
+      summary: Create org unit (requires entitlement:org:manage)
+      responses:
+        "201": { description: Org unit created }
+  /teams:
+    get:
+      tags: [OrgHierarchy]
+      summary: List teams with org lineage
+      responses:
+        "200": { description: Team list }
+    post:
+      tags: [OrgHierarchy]
+      summary: Create operational team
+      responses:
+        "201": { description: Team created }
+  /queues:
+    get:
+      tags: [Queues]
+      summary: List work queues (filterable by region, legal entity, team, allowed request type)
+      parameters:
+        - { name: teamId, in: query, schema: { type: string, format: uuid } }
+        - { name: regionCode, in: query, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: eligibleForBarrier, in: query, schema: { type: array, items: { type: string } } }
+      responses:
+        "200":
+          description: Work queues
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/WorkQueue" } }
+    post:
+      tags: [Queues]
+      summary: Create work queue with SLA defaults and acceptance mode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkQueue" }
+      responses:
+        "201": { description: Queue created }
+  /queues/{queueId}/members:
+    put:
+      tags: [RolesAndMemberships]
+      summary: Assign team or user membership to a work queue (emits entitlement.membership.changed.v1)
+      parameters:
+        - { name: queueId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Queue membership updated }
+  /barriers:
+    get:
+      tags: [Barriers]
+      summary: List Information Barrier definitions
+      responses:
+        "200": { description: Barrier definitions }
+  /barriers/{barrierCode}/clearances:
+    post:
+      tags: [Barriers]
+      summary: Grant time-boxed wall-crossing clearance (audited; requires entitlement:barrier:grant)
+      parameters:
+        - { name: barrierCode, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, justification, validUntil]
+              properties:
+                userId: { type: string, format: uuid }
+                justification: { type: string }
+                ticketRef: { type: string }
+                validUntil: { type: string, format: date-time }
+      responses:
+        "201": { description: Clearance granted }
+    delete:
+      tags: [Barriers]
+      summary: Revoke wall-crossing clearance (immediate policy epoch bump + Redis eviction)
+      parameters:
+        - { name: barrierCode, in: path, required: true, schema: { type: string } }
+        - { name: userId, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Clearance revoked immediately }
+  /delegations:
+    post:
+      tags: [Delegations]
+      summary: Create time-boxed out-of-office / desk cover delegation (cannot elevate barriers or bypass SoD)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [delegatorUserId, delegateUserId, validFrom, validTo]
+              properties:
+                delegatorUserId: { type: string, format: uuid }
+                delegateUserId: { type: string, format: uuid }
+                validFrom: { type: string, format: date-time }
+                validTo: { type: string, format: date-time }
+                scopeQueueIds: { type: array, items: { type: string, format: uuid } }
+      responses:
+        "201": { description: Delegation created }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    AuthzCheckRequest:
+      type: object
+      required: [actorUserId, permission, resource]
+      properties:
+        actorUserId: { type: string, format: uuid }
+        onBehalfOfUserId: { type: string, format: uuid, nullable: true }
+        permission: { type: string, examples: ["workflow:task:approve"] }
+        resource:
+          type: object
+          required: [type]
+          properties:
+            type: { type: string, enum: [REQUEST, TASK, DOCUMENT, CATALOG, QUEUE, AUDIT] }
+            id: { type: string }
+            ownerOrgId: { type: string, format: uuid }
+            ownerTeamId: { type: string, format: uuid }
+            ownerQueueId: { type: string, format: uuid }
+            requesterUserId: { type: string, format: uuid }
+            assigneeUserId: { type: string, format: uuid }
+            legalEntityId: { type: string, format: uuid }
+            productCode: { type: string }
+            sensitivityTier: { type: string, enum: [PUBLIC_INTERNAL, CONFIDENTIAL, RESTRICTED_MNPI, PII_SENSITIVE] }
+            barrierTags: { type: array, items: { type: string } }
+            makerUserIds: { type: array, items: { type: string, format: uuid } }
+            previousOwnerTeamIds: { type: array, items: { type: string, format: uuid } }
+            watcherUserIds: { type: array, items: { type: string, format: uuid } }
+    AuthzCheckResponse:
+      type: object
+      required: [allowed, decisionCode, policyEpoch]
+      properties:
+        allowed: { type: boolean }
+        decisionCode: { type: string, examples: [ALLOW_QUEUE_MEMBER, ERR_BARRIER_RESTRICTED, ERR_SOD_VIOLATION, ERR_DEFAULT_DENY] }
+        maskedFields: { type: array, items: { type: string } }
+        effectiveActorId: { type: string, format: uuid }
+        onBehalfOfUserId: { type: string, format: uuid, nullable: true }
+        policyEpoch: { type: integer }
+    QueryScopeResponse:
+      type: object
+      required: [unrestricted, allowedOrgIds, allowedTeamIds, allowedQueueIds, clearedBarrierTags, allowedSensitivityTiers, includeRequesterOwn, policyEpoch]
+      properties:
+        unrestricted: { type: boolean, description: "True only for break-glass/approved compliance scope" }
+        allowedOrgIds: { type: array, items: { type: string, format: uuid } }
+        allowedTeamIds: { type: array, items: { type: string, format: uuid } }
+        allowedQueueIds: { type: array, items: { type: string, format: uuid } }
+        allowedLegalEntityIds: { type: array, items: { type: string, format: uuid } }
+        allowedProductCodes: { type: array, items: { type: string } }
+        clearedBarrierTags: { type: array, items: { type: string } }
+        allowedSensitivityTiers: { type: array, items: { type: string } }
+        includeRequesterOwn: { type: boolean }
+        includeWatcherOwn: { type: boolean }
+        includePriorTeamHistoryDays: { type: integer, default: 30 }
+        policyEpoch: { type: integer }
+    WorkQueue:
+      type: object
+      required: [code, name, teamId, orgUnitId, acceptanceMode]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, examples: [BO_SSI_EMEA_RATES] }
+        name: { type: string }
+        teamId: { type: string, format: uuid }
+        orgUnitId: { type: string, format: uuid }
+        regionCode: { type: string }
+        legalEntityId: { type: string, format: uuid }
+        acceptanceMode: { type: string, enum: [DIRECT, ACCEPT_REQUIRED] }
+        assignmentMode: { type: string, enum: [PULL, ROUND_ROBIN, SKILL_BASED] }
+        clearedBarrierTags: { type: array, items: { type: string } }
+        businessCalendarCode: { type: string }
+        active: { type: boolean }

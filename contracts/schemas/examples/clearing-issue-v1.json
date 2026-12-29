@@ -1,0 +1,134 @@
+{
+  "schemaFormatVersion": "1.0",
+  "requestTypeCode": "CM.CLEARING_BREAK",
+  "title": "CCP / Clearing Break & Allocation Issue",
+  "description": "Investigate and remediate rejected, unallocated, or mismatched trades at CCPs and clearing brokers.",
+  "assetClassCode": "CLEARING_CCP",
+  "sections": [
+    {
+      "id": "sec_clearing",
+      "title": "Clearing & Venue Details",
+      "columns": 2,
+      "fieldKeys": ["trade_id", "uti_usi", "ccp_venue", "clearing_account", "execution_venue", "break_type", "account_code", "ccp_rejection_code"]
+    },
+    {
+      "id": "sec_allocations",
+      "title": "Split Allocations / Give-Ups",
+      "columns": 1,
+      "fieldKeys": ["allocations", "resolution_notes"]
+    }
+  ],
+  "fields": [
+    { "key": "trade_id", "label": "Execution / Trade ID", "dataType": "string", "componentType": "text", "required": true, "promotedColumn": "trade_id" },
+    { "key": "uti_usi", "label": "UTI / USI", "dataType": "string", "componentType": "text", "required": true },
+    {
+      "key": "ccp_venue",
+      "label": "CCP / Clearing House",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "promotedColumn": "ccp_venue",
+      "options": [
+        { "value": "LCH_SWAPCLEAR", "label": "LCH SwapClear" },
+        { "value": "LCH_LTD", "label": "LCH Ltd (RepoClear/EquityClear)" },
+        { "value": "CME", "label": "CME Clearing" },
+        { "value": "ICE_CLEAR", "label": "ICE Clear" },
+        { "value": "EUREX", "label": "Eurex Clearing" },
+        { "value": "OCC", "label": "OCC" },
+        { "value": "NSCC", "label": "NSCC / DTCC" }
+      ]
+    },
+    { "key": "clearing_account", "label": "Clearing Member Account", "dataType": "string", "componentType": "text", "required": true },
+    {
+      "key": "execution_venue",
+      "label": "Execution Venue",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "options": [
+        { "value": "SEF", "label": "SEF" },
+        { "value": "MTF", "label": "MTF / OTF" },
+        { "value": "EXCHANGE", "label": "Exchange" },
+        { "value": "OTC", "label": "OTC Bilateral" }
+      ]
+    },
+    {
+      "key": "break_type",
+      "label": "Clearing Break Type",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "options": [
+        { "value": "UNALLOCATED_BLOCK", "label": "Unallocated Block" },
+        { "value": "REJECTED_AT_CCP", "label": "Rejected at CCP" },
+        { "value": "LIMIT_BREACH", "label": "Credit / Clearing Limit Breach" },
+        { "value": "GIVE_UP_PENDING", "label": "Give-Up Pending / Rejected" },
+        { "value": "NOVATION_ERROR", "label": "Novation Error" },
+        { "value": "CLEARING_BROKER_MISMATCH", "label": "Clearing Broker Mismatch" }
+      ]
+    },
+    {
+      "key": "counterparty_id",
+      "label": "Client / Executing Counterparty (derived from Account)",
+      "dataType": "entity_lookup",
+      "componentType": "entity_lookup",
+      "required": false,
+      "promotedColumn": "counterparty_id",
+      "lookupSource": { "sourceKey": "counterparties", "searchable": true }
+    },
+    {
+      "key": "account_code",
+      "label": "Counterparty / Account",
+      "helpText": "Search by counterparty name, code, LEI, MDM ID, account code, or ALERT ID and select an account.",
+      "dataType": "entity_lookup",
+      "componentType": "account_lookup",
+      "required": true,
+      "promotedColumn": "account_code",
+      "lookupSource": { "sourceKey": "accounts", "searchable": true, "autoFill": { "counterparty_id": "customerCode" } }
+    },
+    { "key": "ccp_rejection_code", "label": "CCP / Middleware Rejection Code", "dataType": "string", "componentType": "text" },
+    {
+      "key": "allocations",
+      "label": "Allocation Legs",
+      "dataType": "repeatable_grid",
+      "componentType": "repeatable_grid",
+      "gridColumns": [
+        { "key": "sub_account", "label": "Fund / Sub-Account", "dataType": "string", "componentType": "text", "required": true },
+        { "key": "quantity", "label": "Qty / Notional", "dataType": "decimal", "componentType": "number", "required": true },
+        { "key": "clearing_broker_bic", "label": "Clearing Broker BIC", "dataType": "string", "componentType": "bic_swift", "required": true },
+        { "key": "give_up_code", "label": "Give-Up Code", "dataType": "string", "componentType": "text" }
+      ]
+    },
+    { "key": "resolution_notes", "label": "Issue Summary", "dataType": "string", "componentType": "textarea", "required": true }
+  ],
+  "rules": [
+    {
+      "id": "rule_require_allocations",
+      "when": { "field": "break_type", "op": "in", "value": ["UNALLOCATED_BLOCK", "GIVE_UP_PENDING"] },
+      "then": [{ "action": "require", "target": "allocations" }]
+    },
+    {
+      "id": "rule_limit_alert",
+      "when": { "field": "break_type", "op": "eq", "value": "LIMIT_BREACH" },
+      "then": [{ "action": "showWarningBanner", "target": "sec_clearing", "message": "Escalate credit limit breach to Prime/Clearing Risk before resubmitting to CCP." }]
+    }
+  ],
+  "documentRequirements": [
+    {
+      "documentType": "CLEARING_ALLOCATION_ADVICE",
+      "label": "Client Allocation Advice / File",
+      "required": false,
+      "when": { "field": "break_type", "op": "eq", "value": "UNALLOCATED_BLOCK" },
+      "verificationChecklist": [
+        { "checkKey": "sum_equals_block", "label": "Sum of allocation quantities equals parent block trade" }
+      ]
+    },
+    {
+      "documentType": "CCP_REJECTION_NOTICE",
+      "label": "CCP / Middleware Rejection Evidence",
+      "required": false,
+      "when": { "field": "break_type", "op": "eq", "value": "REJECTED_AT_CCP" }
+    }
+  ],
+  "summaryBadges": ["trade_id", "account_code", "ccp_venue", "break_type"]
+}

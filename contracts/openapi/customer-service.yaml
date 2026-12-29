@@ -1,0 +1,115 @@
+openapi: 3.1.0
+info:
+  title: SRT Customer Index Service API
+  version: 1.0.0
+  description: Customer index covering Clients/Institutions, Individuals, Accounts, authorized contacts, and master-system crosswalk references.
+servers:
+  - url: http://customer-service:8109
+paths:
+  /health/ready:
+    get:
+      summary: Readiness probe
+      responses:
+        "200": { description: Service ready }
+  /v1/customers/lookup:
+    get:
+      summary: Search active institutions and individuals (also matches master-system external IDs)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [INSTITUTION, INDIVIDUAL] } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 50 } }
+      responses:
+        "200": { description: Lookup items }
+  /v1/customers/resolve:
+    get:
+      summary: Reverse-lookup a customer or account by master-system ID
+      parameters:
+        - { name: masterSystem, in: query, required: true, schema: { type: string } }
+        - { name: externalId, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Resolved entity and master-system references }
+        "404": { description: Not found }
+  /v1/customers:
+    get:
+      summary: List customers (institutions and individuals)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [INSTITUTION, INDIVIDUAL] } }
+        - { name: tier, in: query, schema: { type: string } }
+        - { name: kycStatus, in: query, schema: { type: string } }
+        - { name: active, in: query, schema: { type: boolean } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+      responses:
+        "200": { description: Customer list }
+        "403": { description: Missing customer:record:read }
+    post:
+      summary: Create institution or individual customer (with optional master-system externalRefs)
+      responses:
+        "201": { description: Created customer }
+        "403": { description: Missing customer:record:write }
+        "409": { description: Duplicate customerCode, LEI, or externalRef }
+  /v1/customers/{customerIdOrCode}:
+    get:
+      summary: Get customer detail with contacts, accounts, and master-system references
+      parameters:
+        - { name: customerIdOrCode, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Customer detail }
+        "404": { description: Not found }
+    patch:
+      summary: Update customer fields
+      parameters:
+        - { name: customerIdOrCode, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Updated customer }
+        "404": { description: Not found }
+  /v1/customers/{customerId}/contacts:
+    post:
+      summary: Add authorized contact
+      responses:
+        "201": { description: Created contact }
+  /v1/customers/{customerId}/external-refs:
+    post:
+      summary: Link a master-system reference to a customer
+      responses:
+        "201": { description: Linked external reference }
+        "409": { description: Duplicate master-system reference }
+  /v1/customers/{customerId}/hydrate:
+    post:
+      summary: Pull/refresh customer record status via master-system adapter port
+      responses:
+        "200": { description: Hydration / sync status }
+  /v1/accounts/lookup:
+    get:
+      summary: Search active accounts (also matches master-system external IDs)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: customerCode, in: query, schema: { type: string } }
+        - { name: accountType, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 50 } }
+      responses:
+        "200": { description: Lookup items }
+  /v1/accounts:
+    get:
+      summary: List accounts
+      responses:
+        "200": { description: Account list }
+    post:
+      summary: Create account linked to an institution or individual
+      responses:
+        "201": { description: Created account }
+        "409": { description: Duplicate accountCode or externalRef }
+  /v1/accounts/{accountIdOrCode}:
+    get:
+      summary: Get account detail with owner summary and master-system references
+      responses:
+        "200": { description: Account detail }
+    patch:
+      summary: Update account fields
+      responses:
+        "200": { description: Updated account }
+  /v1/accounts/{accountId}/external-refs:
+    post:
+      summary: Link a master-system reference to an account
+      responses:
+        "201": { description: Linked external reference }

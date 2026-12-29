@@ -1,0 +1,231 @@
+openapi: 3.1.0
+info:
+  title: Workflow & Task Service API
+  version: 1.0.0
+  description: |
+    Temporal-backed orchestration service for multi-task workflows materialized from pinned
+    `workflow_template_versions`. Runs Temporal Python Workers (durable timers, rework loops,
+    and signals) and projects state into PostgreSQL `workflow_db` for fast entitlement-scoped
+    task queries and hard DB-layer Maker-Checker Segregation of Duties checks.
+servers:
+  - url: http://workflow-task-service:8105/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Workflows
+  - name: Tasks
+paths:
+  /workflows/by-request/{requestId}:
+    get:
+      tags: [Workflows]
+      summary: Fetch workflow instance, DAG edges, and task list for a service request
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Workflow instance with tasks and dependencies
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkflowInstanceView" }
+        "404": { description: Not yet materialized or not authorized }
+
+  /workflows/{workflowId}/tasks:
+    post:
+      tags: [Workflows]
+      summary: Inject an ad-hoc task mid-flight (e.g., Legal / Tax / Stock Loan consultation)
+      parameters:
+        - { name: workflowId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, taskType, ownerQueueId, requiredBeforeClosure]
+              properties:
+                title: { type: string, maxLength: 200 }
+                taskType:
+                  type: string
+                  enum: [ACTION, CLIENT_DOC_COLLECTION, DOC_VERIFICATION, FOUR_EYES_APPROVAL, EXTERNAL_SYSTEM_UPDATE, RECONCILIATION]
+                ownerQueueId: { type: string, format: uuid }
+                predecessorTaskIds: { type: array, items: { type: string, format: uuid } }
+                successorTaskIds: { type: array, items: { type: string, format: uuid } }
+                distinctFromTaskIds: { type: array, items: { type: string, format: uuid } }
+                requiredBeforeClosure: { type: boolean, default: true }
+                requiredDocumentTypes: { type: array, items: { type: string } }
+      responses:
+        "201": { description: Ad-hoc task added }
+
+  /tasks:
+    get:
+      tags: [Tasks]
+      summary: Entitlement-scoped task workbench query (assigned, team queue, four-eyes checker queue, blocked)
+      parameters:
+        - { name: tab, in: query, schema: { type: string, enum: [assigned, queue_open, awaiting_approval, blocked] } }
+        - { name: ownerQueueId, in: query, schema: { type: string, format: uuid } }
+        - { name: taskType, in: query, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+      responses:
+        "200":
+          description: Task page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/TaskInstance" } }
+                  nextCursor: { type: string, nullable: true }
+
+  /tasks/{taskId}:
+    get:
+      tags: [Tasks]
+      summary: Get single task detail (including maker-checker refs & linked doc gate status)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Task detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskInstance" }
+
+  /tasks/{taskId}/claim:
+    post:
+      tags: [Tasks]
+      summary: Claim unassigned READY task
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Claimed }
+        "409": { description: Already claimed or blocked by predecessor }
+
+  /tasks/{taskId}/complete:
+    post:
+      tags: [Tasks]
+      summary: Complete task (enforces doc-verification gates and unlocks downstream DAG tasks)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                outputPayload: { type: object, additionalProperties: true }
+                externalConfirmationRef: { type: string, examples: [ALERT-SSI-992841] }
+                note: { type: string }
+      responses:
+        "200": { description: Completed }
+        "409": { description: Required documents not yet CLEAN/VERIFIED or predecessors incomplete }
+
+  /tasks/{taskId}/approve:
+    post:
+      tags: [Tasks]
+      summary: Approve FOUR_EYES_APPROVAL task (strict SoD check against distinctFromTaskCodes + delegations)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        "200": { description: Approved }
+        "403": { description: ERR_SOD_VIOLATION — maker cannot act as checker }
+
+  /tasks/{taskId}/reject:
+    post:
+      tags: [Tasks]
+      summary: Reject task/approval and deterministically reopen target rework predecessor task
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reasonCode, note]
+              properties:
+                reasonCode: { type: string, examples: [DOC_SIGNATURE_MISMATCH, INCOMPLETE_DATA, POLICY_BREACH] }
+                note: { type: string, minLength: 10 }
+                reopenTaskCode: { type: string, description: "Optional explicit predecessor task to reopen" }
+      responses:
+        "200": { description: Rejected & rework triggered }
+
+  /tasks/{taskId}/reassign:
+    post:
+      tags: [Tasks]
+      summary: Reassign individual task independently of parent request (with barrier check)
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetQueueId, reasonCode, note]
+              properties:
+                targetQueueId: { type: string, format: uuid }
+                targetUserId: { type: string, format: uuid, nullable: true }
+                reasonCode: { type: string }
+                note: { type: string, minLength: 10 }
+      responses:
+        "200": { description: Task reassigned }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    WorkflowInstanceView:
+      type: object
+      required: [id, requestId, templateVersionId, status, tasks, edges]
+      properties:
+        id: { type: string, format: uuid }
+        requestId: { type: string, format: uuid }
+        templateVersionId: { type: string, format: uuid }
+        status: { type: string, enum: [ACTIVE, WAITING_EXTERNAL, COMPLETED, CANCELLED, FAILED] }
+        tasks: { type: array, items: { $ref: "#/components/schemas/TaskInstance" } }
+        edges:
+          type: array
+          items:
+            type: object
+            properties:
+              predecessorTaskId: { type: string, format: uuid }
+              successorTaskId: { type: string, format: uuid }
+    TaskInstance:
+      type: object
+      required: [id, taskNumber, taskCode, title, taskType, status, ownerQueueId, ownerTeamId, attemptNumber]
+      properties:
+        id: { type: string, format: uuid }
+        taskNumber: { type: string, examples: [TSK-2026-009412] }
+        taskCode: { type: string, examples: [T5_SSI_FOUR_EYES] }
+        title: { type: string }
+        taskType:
+          type: string
+          enum: [ACTION, CLIENT_DOC_COLLECTION, DOC_VERIFICATION, FOUR_EYES_APPROVAL, EXTERNAL_SYSTEM_UPDATE, RECONCILIATION, NOTIFICATION_STEP]
+        status:
+          type: string
+          enum: [PENDING_DEPS, READY, IN_PROGRESS, WAITING_EXTERNAL, BLOCKED, COMPLETED, REJECTED, SKIPPED, CANCELLED]
+        ownerOrgId: { type: string, format: uuid }
+        ownerTeamId: { type: string, format: uuid }
+        ownerQueueId: { type: string, format: uuid }
+        assigneeUserId: { type: string, format: uuid, nullable: true }
+        completedByUserId: { type: string, format: uuid, nullable: true }
+        distinctFromTaskCodes: { type: array, items: { type: string } }
+        requiredDocumentTypes: { type: array, items: { type: string } }
+        verifiedDocumentIds: { type: array, items: { type: string, format: uuid } }
+        attemptNumber: { type: integer }
+        dueAt: { type: string, format: date-time, nullable: true }
+        rowVersion: { type: integer }

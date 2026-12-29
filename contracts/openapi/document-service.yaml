@@ -1,0 +1,292 @@
+openapi: 3.1.0
+info:
+  title: Document Service API
+  version: 1.0.0
+  description: |
+    Manages document metadata, direct-to-S3/MinIO pre-signed upload & download URLs,
+    SHA-256 integrity checks, async malware/AV scanning quarantine gates, structured
+    verification checklists, immutable document versioning, sensitivity/barrier inheritance,
+    and 7-year regulatory retention / legal holds.
+servers:
+  - url: http://document-service:8106/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Documents
+  - name: Verification
+  - name: Governance
+paths:
+  /documents:
+    get:
+      tags: [Documents]
+      summary: List entitled document metadata attached to a request or task
+      parameters:
+        - { name: requestId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: taskId, in: query, schema: { type: string, format: uuid } }
+        - { name: includeSuperseded, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          description: Document list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DocumentMetadata" } }
+
+  /documents/upload-intent:
+    post:
+      tags: [Documents]
+      summary: Validate entitlement + MIME/size policy and mint short-lived pre-signed PUT URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, documentType, fileName, contentType, sizeBytes, sha256Hex]
+              properties:
+                requestId: { type: string, format: uuid }
+                taskId: { type: string, format: uuid, nullable: true }
+                supersedesDocumentId: { type: string, format: uuid, nullable: true }
+                documentType: { type: string, examples: [SSI_CONFIRMATION_LETTER, CALLBACK_EVIDENCE, KYC_CERTIFICATE] }
+                fileName: { type: string, maxLength: 255 }
+                contentType: { type: string, examples: [application/pdf, image/png, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet] }
+                sizeBytes: { type: integer, minimum: 1, maximum: 52428800 }
+                sha256Hex: { type: string, pattern: "^[a-f0-9]{64}$" }
+                sensitivityTier: { type: string, enum: [PUBLIC_INTERNAL, CONFIDENTIAL, RESTRICTED_MNPI, PII_SENSITIVE] }
+      responses:
+        "201":
+          description: Upload intent & pre-signed PUT URL (300s TTL)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [documentId, uploadUrl, expiresAt, requiredHeaders]
+                properties:
+                  documentId: { type: string, format: uuid }
+                  uploadUrl: { type: string, format: uri }
+                  expiresAt: { type: string, format: date-time }
+                  requiredHeaders: { type: object, additionalProperties: { type: string } }
+        "400": { description: Unsupported MIME type or oversized file }
+
+  /documents/{documentId}/complete:
+    post:
+      tags: [Documents]
+      summary: Confirm S3 upload, verify size/ETag/checksum, transition to PENDING_SCAN & enqueue AV job
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Upload verified & queued for scanning
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentMetadata" }
+
+  /documents/{documentId}/download-url:
+    post:
+      tags: [Documents]
+      summary: Mint 60s pre-signed GET URL (blocks non-CLEAN files and checks barriers; emits audit event)
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Pre-signed download URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [downloadUrl, expiresAt]
+                properties:
+                  downloadUrl: { type: string, format: uri }
+                  expiresAt: { type: string, format: date-time }
+        "404": { description: Not found or barrier restricted }
+        "423": { description: File locked (PENDING_SCAN, SCAN_FAILED, or QUARANTINED) }
+
+  /documents/{documentId}/verify:
+    post:
+      tags: [Verification]
+      summary: Record verification decision & structured checklist (emits document.file.verified.v1 or rejected.v1)
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, checklistResults]
+              properties:
+                decision: { type: string, enum: [VERIFIED, REJECTED] }
+                checklistResults:
+                  type: array
+                  items:
+                    type: object
+                    required: [checkKey, passed]
+                    properties:
+                      checkKey: { type: string }
+                      passed: { type: boolean }
+                      note: { type: string }
+                rejectionReason: { type: string }
+      responses:
+        "200":
+          description: Updated verification state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentMetadata" }
+        "423": { description: Cannot verify non-CLEAN file }
+
+  /documents/{documentId}/legal-hold:
+    put:
+      tags: [Governance]
+      summary: Place or update regulatory/litigation legal hold (blocks lifecycle archival deletion)
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [legalHold, holdReason, ticketRef]
+              properties:
+                legalHold: { type: boolean }
+                holdReason: { type: string }
+                ticketRef: { type: string }
+      responses:
+        "200": { description: Hold updated }
+
+  /documents/upload-links:
+    post:
+      tags: [Documents]
+      summary: Generate a secure one-time capability upload link for an external client (no client login required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, allowedDocumentTypes]
+              properties:
+                requestId: { type: string, format: uuid }
+                taskId: { type: string, format: uuid, nullable: true }
+                allowedDocumentTypes: { type: array, items: { type: string }, minItems: 1 }
+                maxFiles: { type: integer, minimum: 1, maximum: 5, default: 1 }
+                expiresInHours: { type: integer, minimum: 1, maximum: 168, default: 72 }
+                recipientHint: { type: string, description: "Optional non-secret label e.g. client email domain" }
+      responses:
+        "201":
+          description: Created (raw token returned ONCE; only SHA-256 hash persisted)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [linkId, uploadToken, uploadPath, expiresAt, maxFiles]
+                properties:
+                  linkId: { type: string, format: uuid }
+                  uploadToken: { type: string }
+                  uploadPath: { type: string }
+                  expiresAt: { type: string, format: date-time }
+                  maxFiles: { type: integer }
+    get:
+      tags: [Documents]
+      summary: List upload links issued for a request (never returns raw tokens)
+      parameters:
+        - { name: requestId, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Link metadata list }
+
+  /documents/upload-links/{linkId}/revoke:
+    post:
+      tags: [Documents]
+      summary: Immediately revoke an active client upload link
+      parameters:
+        - { name: linkId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Revoked }
+
+  /public-upload/{token}:
+    get:
+      tags: [Documents]
+      summary: Inspect minimal non-sensitive prompt for a one-time client upload token (no SSO cookie)
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Minimal prompt (reference number, requested document labels, size/MIME limits)
+        "410": { description: Link expired, consumed, or revoked }
+  /public-upload/{token}/intent:
+    post:
+      tags: [Documents]
+      summary: Request pre-signed S3/MinIO PUT URL scoped to the capability token
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentType, fileName, contentType, sizeBytes, sha256Hex]
+              properties:
+                documentType: { type: string }
+                fileName: { type: string }
+                contentType: { type: string }
+                sizeBytes: { type: integer, maximum: 52428800 }
+                sha256Hex: { type: string, pattern: "^[a-f0-9]{64}$" }
+      responses:
+        "201": { description: Pre-signed upload URL }
+        "410": { description: Link expired, consumed, or revoked }
+  /public-upload/{token}/complete:
+    post:
+      tags: [Documents]
+      summary: Complete external upload, atomically increment/consume link, trigger AV scan & Temporal signal
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentId]
+              properties:
+                documentId: { type: string, format: uuid }
+      responses:
+        "200": { description: Upload accepted for scanning }
+        "410": { description: Link expired, consumed, or revoked }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    DocumentMetadata:
+      type: object
+      required: [id, requestId, documentType, fileName, versionNumber, scanStatus, verificationStatus, sensitivityTier]
+      properties:
+        id: { type: string, format: uuid }
+        requestId: { type: string, format: uuid }
+        taskId: { type: string, format: uuid, nullable: true }
+        documentType: { type: string }
+        fileName: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer }
+        sha256Hex: { type: string }
+        versionNumber: { type: integer }
+        supersedesDocumentId: { type: string, format: uuid, nullable: true }
+        scanStatus: { type: string, enum: [UPLOAD_INTENT, PENDING_SCAN, CLEAN, QUARANTINED, SCAN_FAILED, EXPIRED] }
+        verificationStatus: { type: string, enum: [NOT_REQUIRED, PENDING, VERIFIED, REJECTED, SUPERSEDED] }
+        verifiedByUserId: { type: string, format: uuid, nullable: true }
+        verifiedAt: { type: string, format: date-time, nullable: true }
+        sensitivityTier: { type: string }
+        barrierTags: { type: array, items: { type: string } }
+        legalHold: { type: boolean }
+        retentionUntil: { type: string, format: date, nullable: true }
+        uploadedByUserId: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }

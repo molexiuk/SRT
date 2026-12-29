@@ -1,0 +1,165 @@
+{
+  "schemaFormatVersion": "1.0",
+  "requestTypeCode": "CM.SETTLEMENT_FAIL",
+  "title": "Trade Settlement Fail / Break Investigation",
+  "description": "Report and resolve failing or unmatched securities/fixed-income trades across DTCC, Euroclear, Clearstream, CREST, and Fedwire.",
+  "assetClassCode": "TRADE_SETTLEMENT",
+  "sections": [
+    {
+      "id": "sec_trade",
+      "title": "Failing Trade Economics",
+      "columns": 3,
+      "fieldKeys": ["trade_id", "security_id", "account_code", "fail_direction", "settlement_date", "settlement_venue", "notional", "currency", "fail_reason"]
+    },
+    {
+      "id": "sec_impact",
+      "title": "Regulatory Penalty & Partial Legs",
+      "columns": 2,
+      "fieldKeys": ["csdr_penalty_applicable", "custodian_status_ref", "partial_legs", "ops_notes"]
+    }
+  ],
+  "fields": [
+    { "key": "trade_id", "label": "Trade ID (OMS/TMS)", "dataType": "string", "componentType": "text", "required": true, "promotedColumn": "trade_id" },
+    {
+      "key": "security_id",
+      "label": "ISIN / CUSIP",
+      "dataType": "string",
+      "componentType": "security_id",
+      "required": true,
+      "promotedColumn": "isin",
+      "validation": { "allowedSecurityFormats": ["ISIN", "CUSIP", "SEDOL"] }
+    },
+    {
+      "key": "counterparty_id",
+      "label": "Counterparty (derived from Account)",
+      "dataType": "entity_lookup",
+      "componentType": "entity_lookup",
+      "required": false,
+      "promotedColumn": "counterparty_id",
+      "lookupSource": { "sourceKey": "counterparties", "searchable": true }
+    },
+    {
+      "key": "account_code",
+      "label": "Counterparty / Account",
+      "helpText": "Search by counterparty name, code, LEI, MDM ID, account code, or ALERT ID and select an account.",
+      "dataType": "entity_lookup",
+      "componentType": "account_lookup",
+      "required": true,
+      "promotedColumn": "account_code",
+      "lookupSource": { "sourceKey": "accounts", "searchable": true, "autoFill": { "counterparty_id": "customerCode" } }
+    },
+    {
+      "key": "fail_direction",
+      "label": "Direction",
+      "dataType": "enum",
+      "componentType": "radio",
+      "required": true,
+      "options": [
+        { "value": "DELIVER_SIDE", "label": "Deliver (We Deliver)" },
+        { "value": "RECEIVE_SIDE", "label": "Receive (We Receive)" }
+      ]
+    },
+    {
+      "key": "settlement_date",
+      "label": "Contractual Settlement Date",
+      "dataType": "date",
+      "componentType": "settlement_date",
+      "required": true,
+      "promotedColumn": "settlement_date",
+      "validation": { "calendarWarningCode": "US_SIFMA" }
+    },
+    {
+      "key": "settlement_venue",
+      "label": "CSD / Venue",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "promotedColumn": "settlement_venue",
+      "options": [
+        { "value": "DTCC", "label": "DTCC" },
+        { "value": "EUROCLEAR", "label": "Euroclear" },
+        { "value": "CLEARSTREAM", "label": "Clearstream" },
+        { "value": "CREST", "label": "CREST" },
+        { "value": "FEDWIRE", "label": "Fedwire" }
+      ]
+    },
+    {
+      "key": "notional",
+      "label": "Settlement Amount",
+      "dataType": "currency_amount",
+      "componentType": "currency_amount",
+      "required": true,
+      "promotedColumn": "notional_amount",
+      "validation": { "scale": 2, "min": "0.01" }
+    },
+    {
+      "key": "currency",
+      "label": "Currency",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "promotedColumn": "currency",
+      "options": [
+        { "value": "USD", "label": "USD" },
+        { "value": "EUR", "label": "EUR" },
+        { "value": "GBP", "label": "GBP" },
+        { "value": "JPY", "label": "JPY" }
+      ]
+    },
+    {
+      "key": "fail_reason",
+      "label": "Fail Reason Code",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "options": [
+        { "value": "DK_UNKNOWN", "label": "DK / Trade Unknown by Counterparty" },
+        { "value": "SHORT_POSITION", "label": "Short Position / Inventory Shortage" },
+        { "value": "SSI_MISMATCH", "label": "SSI / Account Mismatch" },
+        { "value": "PRICE_DIFF", "label": "Price / Accrued Interest Difference" },
+        { "value": "QUANTITY_DIFF", "label": "Quantity Difference" },
+        { "value": "CASH_INSUFFICIENT", "label": "Insufficient Cash" },
+        { "value": "MISSING_ALLOCATION", "label": "Missing Block Allocation" },
+        { "value": "CUTOFF_MISSED", "label": "Market Cutoff Missed" }
+      ]
+    },
+    { "key": "csdr_penalty_applicable", "label": "CSDR Buy-In / Cash Penalty Exposure?", "dataType": "boolean", "componentType": "checkbox", "defaultValue": false },
+    { "key": "custodian_status_ref", "label": "Custodian / CSD Reference", "dataType": "string", "componentType": "text" },
+    {
+      "key": "partial_legs",
+      "label": "Partial Settlement Legs (if split)",
+      "dataType": "repeatable_grid",
+      "componentType": "repeatable_grid",
+      "gridColumns": [
+        { "key": "leg_ref", "label": "Leg Ref", "dataType": "string", "componentType": "text", "required": true },
+        { "key": "quantity", "label": "Qty", "dataType": "decimal", "componentType": "number", "required": true },
+        { "key": "expected_date", "label": "Expected Settle Date", "dataType": "date", "componentType": "date", "required": true }
+      ]
+    },
+    { "key": "ops_notes", "label": "Investigation Summary", "dataType": "string", "componentType": "textarea", "required": true }
+  ],
+  "rules": [
+    {
+      "id": "rule_eu_csdr",
+      "when": { "field": "settlement_venue", "op": "in", "value": ["EUROCLEAR", "CLEARSTREAM"] },
+      "then": [{ "action": "showWarningBanner", "target": "sec_impact", "message": "Verify CSDR settlement discipline penalty exposure and partial settlement eligibility." }]
+    },
+    {
+      "id": "rule_ssi_hint",
+      "when": { "field": "fail_reason", "op": "eq", "value": "SSI_MISMATCH" },
+      "then": [{ "action": "showWarningBanner", "target": "sec_trade", "message": "Root cause is SSI_MISMATCH: link a CM.SSI_UPDATE request or reassign the root-cause task to BO_SSI team." }]
+    }
+  ],
+  "documentRequirements": [
+    {
+      "documentType": "TRADE_RECAP",
+      "label": "Trade Recap / Amended Economics Approval",
+      "required": false,
+      "when": { "field": "fail_reason", "op": "in", "value": ["PRICE_DIFF", "QUANTITY_DIFF", "DK_UNKNOWN"] },
+      "verificationChecklist": [
+        { "checkKey": "fo_confirmed", "label": "Front Office desk confirmed economic terms" }
+      ]
+    }
+  ],
+  "summaryBadges": ["trade_id", "account_code", "security_id", "fail_reason", "settlement_venue"]
+}

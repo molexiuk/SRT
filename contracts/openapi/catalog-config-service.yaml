@@ -1,0 +1,252 @@
+openapi: 3.1.0
+info:
+  title: Catalog & Dynamic Configuration Service API
+  version: 1.0.0
+  description: |
+    Manages the Capital Markets / CIB product taxonomy, request types, immutable versioned
+    dynamic form schemas, versioned multi-task workflow DAG templates, deterministic intake
+    routing rules, SLA policies, business-day holiday calendars, and reference data lookups.
+servers:
+  - url: http://catalog-config-service:8103/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: RequestTypes
+  - name: FormSchemas
+  - name: WorkflowTemplates
+  - name: RoutingAndSLA
+  - name: Lookups
+paths:
+  /request-types:
+    get:
+      tags: [RequestTypes]
+      summary: List request types filtered by asset class or status
+      parameters:
+        - { name: assetClass, in: query, schema: { type: string } }
+        - { name: activeOnly, in: query, schema: { type: boolean, default: true } }
+      responses:
+        "200": { description: Request type definitions }
+    post:
+      tags: [RequestTypes]
+      summary: Register a new product/request type (requires catalog:config:author)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RequestType" }
+      responses:
+        "201": { description: Created }
+  /request-types/{code}:
+    get:
+      tags: [RequestTypes]
+      summary: Get request type metadata and pointers to active published form/workflow versions
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Request type metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RequestType" }
+
+  /form-schemas:
+    post:
+      tags: [FormSchemas]
+      summary: Create a new DRAFT form schema version (validated against dynamic-form-schema.json)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FormSchemaDraftInput" }
+      responses:
+        "201": { description: Draft schema created }
+  /form-schemas/{versionId}:
+    get:
+      tags: [FormSchemas]
+      summary: Fetch specific immutable form schema version (used by pinned open/closed requests)
+      parameters:
+        - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Form schema version
+          headers:
+            Cache-Control: { schema: { type: string, examples: ["public, max-age=31536000, immutable"] } }
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FormSchemaVersion" }
+  /form-schemas/{versionId}/publish:
+    post:
+      tags: [FormSchemas]
+      summary: Transition REVIEW → PUBLISHED (locks schema forever, computes SHA-256, emits catalog.form_schema.published.v1)
+      parameters:
+        - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Published }
+        "409": { description: Already published or missing four-eyes review }
+  /form-schemas/{versionId}/validate:
+    post:
+      tags: [FormSchemas]
+      summary: Authoritatively validate dynamic payload + evaluate AST conditional rules + extract promoted columns
+      parameters:
+        - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payload, mode]
+              properties:
+                payload: { type: object, additionalProperties: true }
+                mode: { type: string, enum: [DRAFT, SUBMIT] }
+                context: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Validation outcome + extracted promoted columns + required document types
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [valid, errors, promotedColumns, requiredDocumentTypes]
+                properties:
+                  valid: { type: boolean }
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        field: { type: string }
+                        code: { type: string }
+                        message: { type: string }
+                  promotedColumns: { type: object, additionalProperties: true }
+                  requiredDocumentTypes: { type: array, items: { type: string } }
+                  computedBarrierTags: { type: array, items: { type: string } }
+
+  /workflow-templates:
+    post:
+      tags: [WorkflowTemplates]
+      summary: Create DRAFT workflow DAG template version (validated against workflow-template.schema.json)
+      responses:
+        "201": { description: Draft template created }
+  /workflow-templates/{versionId}:
+    get:
+      tags: [WorkflowTemplates]
+      summary: Fetch immutable workflow template version
+      parameters:
+        - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Workflow template JSON }
+  /workflow-templates/{versionId}/publish:
+    post:
+      tags: [WorkflowTemplates]
+      summary: Publish workflow template (validates acyclic DAG + maker-checker references)
+      parameters:
+        - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Published }
+
+  /routing/evaluate:
+    post:
+      tags: [RoutingAndSLA]
+      summary: Deterministically evaluate ordered routing rules + compute SLA due timestamp using business calendar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestTypeCode, legalEntityId, promotedColumns, payload, submittedAt]
+              properties:
+                requestTypeCode: { type: string }
+                legalEntityId: { type: string, format: uuid }
+                requesterOrgId: { type: string, format: uuid }
+                priority: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+                promotedColumns: { type: object, additionalProperties: true }
+                payload: { type: object, additionalProperties: true }
+                submittedAt: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Routing & SLA decision with explainability metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoutingDecision" }
+  /routing-rules:
+    get:
+      tags: [RoutingAndSLA]
+      summary: List routing rules for a request type
+      parameters:
+        - { name: requestTypeCode, in: query, schema: { type: string } }
+      responses:
+        "200": { description: Ordered routing rules }
+    put:
+      tags: [RoutingAndSLA]
+      summary: Replace ordered routing ruleset (requires catalog:routing:manage)
+      responses:
+        "200": { description: Rules updated }
+
+  /lookups/{sourceKey}:
+    get:
+      tags: [Lookups]
+      summary: Search canonical reference data (proxied to ACL refdata-integration-service in Phase 2+)
+      parameters:
+        - { name: sourceKey, in: path, required: true, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: parentId, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 50 } }
+      responses:
+        "200": { description: Canonical lookup options }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    RequestType:
+      type: object
+      required: [code, title, assetClassCode, defaultSensitivityTier]
+      properties:
+        code: { type: string, examples: [CM.SSI_UPDATE] }
+        title: { type: string }
+        description: { type: string }
+        assetClassCode: { type: string }
+        defaultSensitivityTier: { type: string, enum: [PUBLIC_INTERNAL, CONFIDENTIAL, RESTRICTED_MNPI, PII_SENSITIVE] }
+        defaultBarrierTags: { type: array, items: { type: string } }
+        activeFormSchemaVersionId: { type: string, format: uuid }
+        activeWorkflowTemplateVersionId: { type: string, format: uuid }
+        active: { type: boolean }
+    FormSchemaDraftInput:
+      type: object
+      required: [requestTypeCode, schemaDocument]
+      properties:
+        requestTypeCode: { type: string }
+        changeSummary: { type: string }
+        schemaDocument: { type: object, additionalProperties: true }
+    FormSchemaVersion:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        requestTypeCode: { type: string }
+        versionNumber: { type: integer }
+        status: { type: string, enum: [DRAFT, REVIEW, PUBLISHED, DEPRECATED] }
+        checksumSha256: { type: string }
+        schemaDocument: { type: object, additionalProperties: true }
+        publishedAt: { type: string, format: date-time, nullable: true }
+    RoutingDecision:
+      type: object
+      required: [targetQueueId, targetTeamId, targetOrgId, slaPolicyId, slaDueAt, businessCalendarCode, workflowTemplateVersionId, matchedRuleId]
+      properties:
+        targetQueueId: { type: string, format: uuid }
+        targetTeamId: { type: string, format: uuid }
+        targetOrgId: { type: string, format: uuid }
+        acceptanceMode: { type: string, enum: [DIRECT, ACCEPT_REQUIRED] }
+        slaPolicyId: { type: string, format: uuid }
+        slaDueAt: { type: string, format: date-time }
+        olaDueAt: { type: string, format: date-time }
+        businessCalendarCode: { type: string }
+        workflowTemplateVersionId: { type: string, format: uuid }
+        autoBarrierTags: { type: array, items: { type: string } }
+        autoWatcherUserIds: { type: array, items: { type: string, format: uuid } }
+        matchedRuleId: { type: string, format: uuid }
+        matchedRuleExplanation: { type: string }

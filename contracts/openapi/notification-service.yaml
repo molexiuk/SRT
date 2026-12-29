@@ -1,0 +1,97 @@
+openapi: 3.1.0
+info:
+  title: Notification Service API
+  version: 1.0.0
+  description: |
+    Event-driven notification inbox, channel templates, user/team subscription preferences,
+    digest batching, and outbound delivery tracking (in-app/SSE via Redis pub-sub, Email/SMTP,
+    MS Teams/Slack webhooks). Never blocks core request/task mutations.
+servers:
+  - url: http://notification-service:8107/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Inbox
+  - name: Preferences
+paths:
+  /notifications:
+    get:
+      tags: [Inbox]
+      summary: Current user's in-app notification feed
+      parameters:
+        - { name: unreadOnly, in: query, schema: { type: boolean, default: false } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 30, maximum: 100 } }
+      responses:
+        "200":
+          description: Notification page + unread counter
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unreadCount: { type: integer }
+                  items: { type: array, items: { $ref: "#/components/schemas/NotificationItem" } }
+                  nextCursor: { type: string, nullable: true }
+  /notifications/{notificationId}/read:
+    post:
+      tags: [Inbox]
+      summary: Mark notification read
+      parameters:
+        - { name: notificationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Marked read }
+  /notifications/read-all:
+    post:
+      tags: [Inbox]
+      summary: Mark all notifications read for current user
+      responses:
+        "204": { description: All marked read }
+  /preferences:
+    get:
+      tags: [Preferences]
+      summary: Get user notification channel preferences (in-app, email, Teams, digest window)
+      responses:
+        "200":
+          description: Preference matrix
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPreferences" }
+    put:
+      tags: [Preferences]
+      summary: Update user notification preferences (critical SLA/barrier alerts cannot be muted)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NotificationPreferences" }
+      responses:
+        "200": { description: Updated }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    NotificationItem:
+      type: object
+      required: [id, eventType, title, body, severity, createdAt, read]
+      properties:
+        id: { type: string, format: uuid }
+        eventType: { type: string, examples: [request.case.reassigned.v1, request.case.sla_warning.v1] }
+        title: { type: string, description: "Barrier-safe summary — never exposes restricted MNPI titles" }
+        body: { type: string }
+        severity: { type: string, enum: [INFO, WARNING, CRITICAL] }
+        resourceType: { type: string }
+        resourceId: { type: string, format: uuid }
+        read: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    NotificationPreferences:
+      type: object
+      properties:
+        inAppEnabled: { type: boolean, default: true }
+        emailEnabled: { type: boolean, default: true }
+        teamsEnabled: { type: boolean, default: false }
+        digestMode: { type: string, enum: [IMMEDIATE, HOURLY_DIGEST, DAILY_DIGEST], default: IMMEDIATE }
+        mutedEventTypes: { type: array, items: { type: string } }

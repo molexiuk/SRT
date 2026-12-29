@@ -1,0 +1,314 @@
+openapi: 3.1.0
+info:
+  title: Request Service API
+  version: 1.0.0
+  description: |
+    System of record for CIB & Capital Markets service requests. Owns the case state machine,
+    pinned dynamic payload (`payload_jsonb` + promoted trade columns), team/queue ownership,
+    audited cross-team reassignment with bounce-back detection, SLA/OLA clocks, comments,
+    watchers, linked cases, and external OMS/TMS/CCP references.
+servers:
+  - url: http://request-service:8104/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Requests
+  - name: Assignment
+  - name: Collaboration
+paths:
+  /requests:
+    get:
+      tags: [Requests]
+      summary: Entitlement-scoped query using PDP SQL predicates + RLS
+      parameters:
+        - { name: view, in: query, schema: { type: string } }
+        - { name: ownerQueueId, in: query, schema: { type: string, format: uuid } }
+        - { name: ownerTeamId, in: query, schema: { type: string, format: uuid } }
+        - { name: requestTypeCode, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: array, items: { type: string } } }
+        - { name: priority, in: query, schema: { type: string } }
+        - { name: tradeId, in: query, schema: { type: string } }
+        - { name: isin, in: query, schema: { type: string } }
+        - { name: counterpartyId, in: query, schema: { type: string } }
+        - { name: settlementDateFrom, in: query, schema: { type: string, format: date } }
+        - { name: settlementDateTo, in: query, schema: { type: string, format: date } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: sort, in: query, schema: { type: string, default: "slaDueAt:asc" } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: Filtered page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ServiceRequest" } }
+                  nextCursor: { type: string, nullable: true }
+    post:
+      tags: [Requests]
+      summary: Create request (DRAFT or SUBMITTED). On SUBMIT validates schema, routes, and emits request.case.created.v1 via outbox.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRequestCommand" }
+      responses:
+        "201":
+          description: Request created
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceRequest" }
+        "400": { description: Dynamic form validation failed }
+        "403": { description: Entitlement denied }
+
+  /requests/{requestId}:
+    get:
+      tags: [Requests]
+      summary: Get single request (enforces org, barrier, anti-enumeration 404, and strips internal/masked fields)
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Service request
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceRequest" }
+        "404": { description: Not found or restricted }
+    patch:
+      tags: [Requests]
+      summary: Patch editable fields & payload (rejects status/owner mass assignment)
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                title: { type: string, maxLength: 240 }
+                priority: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+                payload: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Updated request }
+        "412": { description: Stale ETag }
+
+  /requests/{requestId}/submit:
+    post:
+      tags: [Requests]
+      summary: Submit an existing DRAFT request
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200": { description: Submitted & routed }
+
+  /requests/{requestId}/status:
+    post:
+      tags: [Requests]
+      summary: Controlled state machine transition (cancel, hold, resume, resolve, close, reopen)
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetStatus, reasonCode]
+              properties:
+                targetStatus: { type: string, enum: [ON_HOLD, IN_PROGRESS, AWAITING_CLIENT, RESOLVED, CLOSED, CANCELLED, REJECTED] }
+                reasonCode: { type: string }
+                note: { type: string }
+      responses:
+        "200": { description: Transitioned }
+        "409": { description: Invalid transition or open mandatory tasks }
+
+  /requests/{requestId}/claim:
+    post:
+      tags: [Assignment]
+      summary: Claim unassigned queue item for caller (atomic compare-and-set)
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Claimed }
+        "409": { description: Already claimed by another user }
+
+  /requests/{requestId}/release:
+    post:
+      tags: [Assignment]
+      summary: Return assigned item back to queue pool
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Released }
+
+  /requests/{requestId}/reassign:
+    post:
+      tags: [Assignment]
+      summary: Audited intra-team or cross-team reassignment with barrier validation & bounce-back detection
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetQueueId, reasonCode, handoffNote, taskCascadePolicy]
+              properties:
+                targetQueueId: { type: string, format: uuid }
+                targetAssigneeUserId: { type: string, format: uuid, nullable: true }
+                reasonCode:
+                  type: string
+                  enum: [MISROUTED_PRODUCT, MISROUTED_REGION, MISROUTED_LEGAL_ENTITY, UPSTREAM_CAUSE_FOUND, SPECIALIST_ESCALATION, FOLLOW_THE_SUN_HANDOFF, CAPACITY_BALANCE, CONFLICT_OF_INTEREST]
+                handoffNote: { type: string, minLength: 15, maxLength: 2000 }
+                taskCascadePolicy: { type: string, enum: [REASSIGN_REQUEST_ONLY, REASSIGN_OPEN_TASKS] }
+      responses:
+        "200":
+          description: Reassigned (returns updated request + bounce alert metadata)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceRequest" }
+        "403": { description: Missing reassign permission or target queue barrier mismatch }
+
+  /requests/{requestId}/accept-handoff:
+    post:
+      tags: [Assignment]
+      summary: Acknowledge pending cross-team reassignment on ACCEPT_REQUIRED target queues
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Handoff accepted }
+
+  /requests/{requestId}/assignment-history:
+    get:
+      tags: [Assignment]
+      summary: Immutable audit list of all assignments, claims, reassignments, and handoff notes
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Reassignment history }
+
+  /requests/{requestId}/comments:
+    get:
+      tags: [Collaboration]
+      summary: List comments (filters out INTERNAL_OPS when caller lacks permission)
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Comments list }
+    post:
+      tags: [Collaboration]
+      summary: Add comment
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body, visibility]
+              properties:
+                body: { type: string, maxLength: 4000 }
+                visibility: { type: string, enum: [PUBLIC, INTERNAL_OPS] }
+      responses:
+        "201": { description: Comment created }
+
+  /requests/{requestId}/links:
+    post:
+      tags: [Collaboration]
+      summary: Link related requests (e.g., Settlement Fail ↔ SSI Update) or external OMS/TMS/CCP reference
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [linkType]
+              properties:
+                linkType: { type: string, enum: [RELATED, BLOCKS, CAUSED_BY, DUPLICATE_OF, SUCCESSOR, EXTERNAL_REF] }
+                targetRequestId: { type: string, format: uuid }
+                externalSystem: { type: string, examples: [MUREX, DTCC, EUROCLEAR, ALERT] }
+                externalRefId: { type: string }
+      responses:
+        "201": { description: Link created }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    CreateRequestCommand:
+      type: object
+      required: [requestTypeCode, formSchemaVersionId, title, priority, legalEntityId, payload]
+      properties:
+        requestTypeCode: { type: string }
+        formSchemaVersionId: { type: string, format: uuid }
+        title: { type: string, maxLength: 240 }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+        legalEntityId: { type: string, format: uuid }
+        payload: { type: object, additionalProperties: true }
+        submit: { type: boolean, default: true }
+    ServiceRequest:
+      type: object
+      required: [id, requestNumber, requestTypeCode, formSchemaVersionId, status, priority, ownerQueueId, ownerTeamId, ownerOrgId, rowVersion]
+      properties:
+        id: { type: string, format: uuid }
+        requestNumber: { type: string, examples: [SR-2026-004812] }
+        requestTypeCode: { type: string }
+        assetClassCode: { type: string }
+        formSchemaVersionId: { type: string, format: uuid }
+        workflowTemplateVersionId: { type: string, format: uuid, nullable: true }
+        title: { type: string }
+        status:
+          type: string
+          enum: [DRAFT, SUBMITTED, TRIAGED, IN_PROGRESS, AWAITING_CLIENT, AWAITING_VERIFICATION, ON_HOLD, RESOLVED, CLOSED, CANCELLED, REJECTED]
+        acceptanceStatus: { type: string, enum: [NONE, PENDING_ACCEPTANCE, ACCEPTED] }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+        requesterUserId: { type: string, format: uuid }
+        ownerOrgId: { type: string, format: uuid }
+        ownerTeamId: { type: string, format: uuid }
+        ownerQueueId: { type: string, format: uuid }
+        assigneeUserId: { type: string, format: uuid, nullable: true }
+        legalEntityId: { type: string, format: uuid }
+        regionCode: { type: string }
+        counterpartyId: { type: string, nullable: true }
+        tradeId: { type: string, nullable: true }
+        isin: { type: string, nullable: true }
+        settlementDate: { type: string, format: date, nullable: true }
+        currency: { type: string, nullable: true }
+        notionalAmount: { type: string, nullable: true, description: "Exact decimal string" }
+        sensitivityTier: { type: string }
+        barrierTags: { type: array, items: { type: string } }
+        reassignmentCount: { type: integer }
+        escalated: { type: boolean }
+        pingPongAlert: { type: boolean }
+        slaDueAt: { type: string, format: date-time, nullable: true }
+        olaDueAt: { type: string, format: date-time, nullable: true }
+        payload: { type: object, additionalProperties: true }
+        rowVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }

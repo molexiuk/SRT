@@ -1,0 +1,436 @@
+name: srt-platform
+
+x-python-common-env: &python-env
+  APP_ENV: local
+  ENABLE_INFORMATION_BARRIERS: "false"
+  OIDC_ISSUER: http://identity-auth-service:8101
+  OIDC_JWKS_URL: http://identity-auth-service:8101/oauth/jwks.json
+  OIDC_AUDIENCE: srt-platform
+  PDP_URL: http://org-entitlement-service:8102
+  CATALOG_URL: http://catalog-config-service:8103
+  REQUEST_URL: http://request-service:8104
+  WORKFLOW_URL: http://workflow-task-service:8105
+  DOCUMENT_URL: http://document-service:8106
+  AUDIT_URL: http://audit-service:8108
+  CUSTOMER_URL: http://customer-service:8109
+  PRODUCT_URL: http://product-service:8110
+  RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+  REDIS_URL: redis://redis:6379/0
+  PYTHONPATH: /app:/common
+
+services:
+  # ---------------------------------------------------------------------------
+  # Infrastructure Tier
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev_postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks: [internal_net, edge_net]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: srt
+      RABBITMQ_DEFAULT_PASS: dev_rmq_password
+    ports:
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [internal_net, edge_net]
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal_net]
+
+  minio:
+    # Drop-in community-maintained MinIO fork (minio/minio removed from Docker Hub)
+    image: pgsty/silo:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin_dev_secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal_net, edge_net]
+
+  minio-init:
+    # Drop-in community-maintained mc fork (minio/mc removed from Docker Hub)
+    image: pgsty/mc:latest
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin_dev_secret &&
+      mc mb --ignore-existing local/srt-documents &&
+      mc anonymous set none local/srt-documents
+      "
+    networks: [internal_net]
+
+  temporal:
+    image: temporalio/auto-setup:1.26.2
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: svc_temporal
+      POSTGRES_PWD: dev_temporal_pw
+      POSTGRES_SEEDS: postgres
+      SKIP_DB_CREATE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator cluster health --address $$(hostname -i | awk '{print $$1}'):7233"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 25s
+    networks: [internal_net]
+
+  temporal-ui:
+    image: temporalio/ui:2.34.0
+    depends_on:
+      temporal: { condition: service_healthy }
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:8088
+    ports:
+      - "8233:8080"
+    networks: [internal_net, edge_net]
+
+  # ---------------------------------------------------------------------------
+  # Python / FastAPI Microservices (Internal Network Only)
+  # ---------------------------------------------------------------------------
+  identity-auth-service:
+    image: srt-platform-identity-auth-service:latest
+    build:
+      context: ..
+      dockerfile: services/identity-auth-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: identity-auth-service
+      DATABASE_URL: postgresql+asyncpg://svc_identity:dev_identity_pw@postgres:5432/identity_db
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  org-entitlement-service:
+    image: srt-platform-org-entitlement-service:latest
+    build:
+      context: ..
+      dockerfile: services/org-entitlement-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: org-entitlement-service
+      DATABASE_URL: postgresql+asyncpg://svc_entitlement:dev_entitlement_pw@postgres:5432/entitlement_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      identity-auth-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8102/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  catalog-config-service:
+    image: srt-platform-catalog-config-service:latest
+    build:
+      context: ..
+      dockerfile: services/catalog-config-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: catalog-config-service
+      DATABASE_URL: postgresql+asyncpg://svc_catalog:dev_catalog_pw@postgres:5432/catalog_db
+      CONTRACTS_EXAMPLES_DIR: /contracts/schemas/examples
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8103/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  request-service:
+    image: srt-platform-request-service:latest
+    build:
+      context: ..
+      dockerfile: services/request-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: request-service
+      DATABASE_URL: postgresql+asyncpg://svc_request:dev_request_pw@postgres:5432/request_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      org-entitlement-service: { condition: service_started }
+      catalog-config-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8104/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  workflow-task-service:
+    image: srt-platform-workflow-task-service:latest
+    build:
+      context: ..
+      dockerfile: services/workflow-task-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: workflow-task-service
+      DATABASE_URL: postgresql+asyncpg://svc_workflow:dev_workflow_pw@postgres:5432/workflow_db
+      TEMPORAL_HOST: temporal:7233
+      TEMPORAL_NAMESPACE: default
+      TEMPORAL_TASK_QUEUE: srt-workflow-tasks
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      temporal: { condition: service_healthy }
+      org-entitlement-service: { condition: service_started }
+      catalog-config-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8105/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    networks: [internal_net]
+
+  document-service:
+    image: srt-platform-document-service:latest
+    build:
+      context: ..
+      dockerfile: services/document-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: document-service
+      DATABASE_URL: postgresql+asyncpg://svc_document:dev_document_pw@postgres:5432/document_db
+      MINIO_ENDPOINT: minio:9000
+      MINIO_PUBLIC_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin_dev_secret
+      MINIO_BUCKET: srt-documents
+      PUBLIC_APP_BASE_URL: http://localhost:8088
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8106/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  notification-service:
+    image: srt-platform-notification-service:latest
+    build:
+      context: ..
+      dockerfile: services/notification-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: notification-service
+      DATABASE_URL: postgresql+asyncpg://svc_notification:dev_notification_pw@postgres:5432/notification_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8107/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  audit-service:
+    image: srt-platform-audit-service:latest
+    build:
+      context: ..
+      dockerfile: services/audit-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: audit-service
+      DATABASE_URL: postgresql+asyncpg://svc_audit:dev_audit_pw@postgres:5432/audit_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8108/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  customer-service:
+    image: srt-platform-customer-service:latest
+    build:
+      context: ..
+      dockerfile: services/customer-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: customer-service
+      DATABASE_URL: postgresql+asyncpg://svc_customer:dev_customer_pw@postgres:5432/customer_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8109/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  product-service:
+    image: srt-platform-product-service:latest
+    build:
+      context: ..
+      dockerfile: services/product-service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: product-service
+      DATABASE_URL: postgresql+asyncpg://svc_product:dev_product_pw@postgres:5432/product_db
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8110/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [internal_net]
+
+  # ---------------------------------------------------------------------------
+  # BFF (Node.js / TypeScript) + React SPA + Edge Gateway
+  # ---------------------------------------------------------------------------
+  bff-web:
+    image: srt-platform-bff-web:latest
+    build:
+      context: ../bff/web
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_ENV: local
+      PORT: "8080"
+      REDIS_URL: redis://redis:6379/0
+      IDENTITY_URL: http://identity-auth-service:8101
+      ENTITLEMENT_URL: http://org-entitlement-service:8102
+      CATALOG_URL: http://catalog-config-service:8103
+      REQUEST_URL: http://request-service:8104
+      WORKFLOW_URL: http://workflow-task-service:8105
+      DOCUMENT_URL: http://document-service:8106
+      NOTIFICATION_URL: http://notification-service:8107
+      AUDIT_URL: http://audit-service:8108
+      CUSTOMER_URL: http://customer-service:8109
+      PRODUCT_URL: http://product-service:8110
+      OIDC_CLIENT_ID: bff-web
+      OIDC_CLIENT_SECRET: dev_bff_secret_change_in_prod
+      COOKIE_SECURE: "false"
+      PUBLIC_APP_BASE_URL: http://localhost:8088
+    depends_on:
+      redis: { condition: service_healthy }
+      identity-auth-service: { condition: service_started }
+      org-entitlement-service: { condition: service_started }
+      catalog-config-service: { condition: service_started }
+      request-service: { condition: service_started }
+      workflow-task-service: { condition: service_started }
+      document-service: { condition: service_started }
+      notification-service: { condition: service_started }
+      audit-service: { condition: service_started }
+      customer-service: { condition: service_started }
+      product-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks: [edge_net, internal_net]
+
+  web-spa:
+    image: srt-platform-web-spa:latest
+    build:
+      context: ../frontend/web
+      dockerfile: Dockerfile
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [edge_net]
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8088:80"
+    depends_on:
+      - bff-web
+      - web-spa
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [edge_net]
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  edge_net:
+    driver: bridge
+  internal_net:
+    driver: bridge
+    internal: true

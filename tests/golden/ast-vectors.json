@@ -1,0 +1,42 @@
+{
+  "description": "Shared golden JSON AST predicate test vectors executed by both Python (ast_eval.py) and TypeScript (astEval.ts).",
+  "vectors": [
+    { "name": "null_predicate_is_true", "predicate": null, "data": {}, "expected": true },
+    { "name": "eq_string_true", "predicate": { "field": "venue", "op": "eq", "value": "DTCC" }, "data": { "venue": "DTCC" }, "expected": true },
+    { "name": "eq_string_false", "predicate": { "field": "venue", "op": "eq", "value": "DTCC" }, "data": { "venue": "EUROCLEAR" }, "expected": false },
+    { "name": "neq_true", "predicate": { "field": "venue", "op": "neq", "value": "DTCC" }, "data": { "venue": "CREST" }, "expected": true },
+    { "name": "eq_bool_true", "predicate": { "field": "beneficiary_changed", "op": "eq", "value": true }, "data": { "beneficiary_changed": true }, "expected": true },
+    { "name": "in_list_true", "predicate": { "field": "venue", "op": "in", "value": ["DTCC", "FEDWIRE"] }, "data": { "venue": "FEDWIRE" }, "expected": true },
+    { "name": "in_list_false", "predicate": { "field": "venue", "op": "in", "value": ["DTCC", "FEDWIRE"] }, "data": { "venue": "EUROCLEAR" }, "expected": false },
+    { "name": "not_in_true", "predicate": { "field": "reason", "op": "notIn", "value": ["SHORT_POSITION"] }, "data": { "reason": "PRICE_DIFF" }, "expected": true },
+    { "name": "is_empty_missing", "predicate": { "field": "linked_trade_id", "op": "isEmpty" }, "data": {}, "expected": true },
+    { "name": "is_empty_blank_string", "predicate": { "field": "linked_trade_id", "op": "isEmpty" }, "data": { "linked_trade_id": "" }, "expected": true },
+    { "name": "is_empty_array", "predicate": { "field": "allocations", "op": "isEmpty" }, "data": { "allocations": [] }, "expected": true },
+    { "name": "not_empty_array", "predicate": { "field": "allocations", "op": "notEmpty" }, "data": { "allocations": [{ "id": 1 }] }, "expected": true },
+    { "name": "gt_decimal_true", "predicate": { "field": "notional", "op": "gt", "value": "25000000" }, "data": { "notional": "25000000.50" }, "expected": true },
+    { "name": "gt_null_is_false", "predicate": { "field": "notional", "op": "gt", "value": -5 }, "data": { "notional": null }, "expected": false },
+    { "name": "gte_blank_string_is_false", "predicate": { "field": "notional", "op": "gte", "value": 0 }, "data": { "notional": "" }, "expected": false },
+    { "name": "lt_negative_true", "predicate": { "field": "delta", "op": "lt", "value": 0 }, "data": { "delta": "-1.25" }, "expected": true },
+    { "name": "lte_equal_true", "predicate": { "field": "score", "op": "lte", "value": 10 }, "data": { "score": 10 }, "expected": true },
+    { "name": "matches_bic_true", "predicate": { "field": "bic", "op": "matches", "value": "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$" }, "data": { "bic": "IRVTUS3NXXX" }, "expected": true },
+    { "name": "matches_bic_false", "predicate": { "field": "bic", "op": "matches", "value": "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$" }, "data": { "bic": "bad" }, "expected": false },
+    {
+      "name": "compound_all_any_not",
+      "predicate": {
+        "all": [
+          { "field": "venue", "op": "in", "value": ["DTCC", "EUROCLEAR"] },
+          {
+            "any": [
+              { "field": "notional", "op": "gte", "value": "1000000" },
+              { "field": "beneficiary_changed", "op": "eq", "value": true }
+            ]
+          },
+          { "not": { "field": "status", "op": "eq", "value": "CANCELLED" } }
+        ]
+      },
+      "data": { "venue": "EUROCLEAR", "notional": "1500000", "beneficiary_changed": false, "status": "SUBMITTED" },
+      "expected": true
+    },
+    { "name": "unknown_op_is_false", "predicate": { "field": "x", "op": "bogus", "value": 1 }, "data": { "x": 1 }, "expected": false }
+  ]
+}

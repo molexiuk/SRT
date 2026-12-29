@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://srt.bank.example/schemas/dynamic-form-schema.json",
+  "title": "SRT Dynamic Form Definition Meta-Schema",
+  "description": "Governs immutable versioned form definitions authored in catalog-config-service and rendered by web-spa. Conditional logic uses a safe declarative AST (no arbitrary JavaScript).",
+  "type": "object",
+  "required": ["schemaFormatVersion", "requestTypeCode", "title", "assetClassCode", "sections", "fields"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaFormatVersion": { "const": "1.0" },
+    "requestTypeCode": { "type": "string", "pattern": "^[A-Z0-9_]+\\.[A-Z0-9_]+$" },
+    "title": { "type": "string" },
+    "description": { "type": "string" },
+    "assetClassCode": { "type": "string" },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "fieldKeys"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "columns": { "type": "integer", "enum": [1, 2, 3], "default": 2 },
+          "collapsible": { "type": "boolean", "default": false },
+          "defaultCollapsed": { "type": "boolean", "default": false },
+          "fieldKeys": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+        }
+      }
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/FieldDefinition" }
+    },
+    "rules": {
+      "type": "array",
+      "default": [],
+      "items": { "$ref": "#/$defs/ConditionalRule" }
+    },
+    "documentRequirements": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["documentType", "label", "required"],
+        "additionalProperties": false,
+        "properties": {
+          "documentType": { "type": "string" },
+          "label": { "type": "string" },
+          "description": { "type": "string" },
+          "required": { "type": "boolean" },
+          "when": { "$ref": "#/$defs/AstPredicate" },
+          "verificationChecklist": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["checkKey", "label"],
+              "properties": {
+                "checkKey": { "type": "string" },
+                "label": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "summaryBadges": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Field keys surfaced in queue workbench chips and header card."
+    }
+  },
+  "$defs": {
+    "FieldDefinition": {
+      "type": "object",
+      "required": ["key", "label", "dataType", "componentType"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "label": { "type": "string" },
+        "helpText": { "type": "string" },
+        "placeholder": { "type": "string" },
+        "dataType": {
+          "type": "string",
+          "enum": ["string", "integer", "decimal", "currency_amount", "date", "datetime", "boolean", "enum", "multi_enum", "entity_lookup", "user_lookup", "repeatable_grid"]
+        },
+        "componentType": {
+          "type": "string",
+          "enum": ["text", "textarea", "number", "currency_amount", "security_id", "bic_swift", "date", "settlement_date", "datetime", "select", "multi_select", "checkbox", "radio", "entity_lookup", "account_lookup", "user_lookup", "repeatable_grid", "info_callout"]
+        },
+        "required": { "type": "boolean", "default": false },
+        "colSpan": { "type": "integer", "enum": [1, 2, 3], "default": 1 },
+        "promotedColumn": {
+          "type": "string",
+          "enum": ["counterparty_id", "account_code", "trade_id", "isin", "cusip", "settlement_date", "value_date", "currency", "notional_amount", "settlement_venue", "ccp_venue", "region_code"],
+          "description": "Maps dynamic field to indexed typed column on service_requests."
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        },
+        "lookupSource": {
+          "type": "object",
+          "required": ["sourceKey"],
+          "properties": {
+            "sourceKey": { "type": "string" },
+            "dependsOn": { "type": "array", "items": { "type": "string" } },
+            "searchable": { "type": "boolean", "default": true },
+            "autoFill": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "validation": {
+          "type": "object",
+          "properties": {
+            "pattern": { "type": "string" },
+            "minLength": { "type": "integer" },
+            "maxLength": { "type": "integer" },
+            "min": { "type": ["number", "string"] },
+            "max": { "type": ["number", "string"] },
+            "scale": { "type": "integer" },
+            "allowedSecurityFormats": { "type": "array", "items": { "type": "string", "enum": ["ISIN", "CUSIP", "SEDOL", "TICKER"] } },
+            "calendarWarningCode": { "type": "string" }
+          }
+        },
+        "gridColumns": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FieldDefinition" },
+          "description": "Required when dataType is repeatable_grid."
+        },
+        "defaultValue": {},
+        "access": {
+          "type": "object",
+          "properties": {
+            "visibility": { "type": "string", "enum": ["ALL", "INTERNAL_OPS"], "default": "ALL" },
+            "classification": { "type": "string", "enum": ["PUBLIC_INTERNAL", "CONFIDENTIAL", "RESTRICTED_MNPI", "PII_SENSITIVE"], "default": "PUBLIC_INTERNAL" },
+            "readPermissions": { "type": "array", "items": { "type": "string" } },
+            "writePermissions": { "type": "array", "items": { "type": "string" } },
+            "maskPattern": { "type": "string" }
+          }
+        }
+      }
+    },
+    "AstPredicate": {
+      "type": "object",
+      "properties": {
+        "all": { "type": "array", "items": { "$ref": "#/$defs/AstPredicate" } },
+        "any": { "type": "array", "items": { "$ref": "#/$defs/AstPredicate" } },
+        "not": { "$ref": "#/$defs/AstPredicate" },
+        "field": { "type": "string" },
+        "op": { "type": "string", "enum": ["eq", "neq", "in", "notIn", "gt", "gte", "lt", "lte", "isEmpty", "notEmpty", "matches"] },
+        "value": {}
+      }
+    },
+    "ConditionalRule": {
+      "type": "object",
+      "required": ["id", "when", "then"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "description": { "type": "string" },
+        "when": { "$ref": "#/$defs/AstPredicate" },
+        "then": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["action", "target"],
+            "properties": {
+              "action": { "type": "string", "enum": ["show", "hide", "require", "unrequire", "enable", "disable", "clearValue", "showWarningBanner", "addBarrierTag"] },
+              "target": { "type": "string" },
+              "message": { "type": "string" },
+              "value": {}
+            }
+          }
+        }
+      }
+    }
+  }
+}

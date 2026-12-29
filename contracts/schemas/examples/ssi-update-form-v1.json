@@ -1,0 +1,270 @@
+{
+  "schemaFormatVersion": "1.0",
+  "requestTypeCode": "CM.SSI_UPDATE",
+  "title": "Settlement Standing Instructions (SSI) Update",
+  "description": "Create, amend, or deactivate client Settlement Standing Instructions across global CSDs, custodians, and cash correspondents.",
+  "assetClassCode": "STATIC_DATA_SSI",
+  "sections": [
+    {
+      "id": "sec_core",
+      "title": "Instruction Overview",
+      "columns": 2,
+      "fieldKeys": ["update_type", "asset_class", "account_code", "effective_date", "has_pending_trade", "linked_trade_id"]
+    },
+    {
+      "id": "sec_market",
+      "title": "Market, Currency & Depository",
+      "columns": 2,
+      "fieldKeys": ["settlement_currency", "settlement_venue", "pset_bic", "depository_bic", "dtc_participant_id", "agent_account_number", "beneficiary_changed"]
+    },
+    {
+      "id": "sec_accounts",
+      "title": "Affected Client Accounts",
+      "columns": 1,
+      "collapsible": true,
+      "fieldKeys": ["affected_accounts", "business_justification"]
+    }
+  ],
+  "fields": [
+    {
+      "key": "update_type",
+      "label": "SSI Request Subtype",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "options": [
+        { "value": "NEW_SSI", "label": "New SSI Setup" },
+        { "value": "AMEND_SSI", "label": "Amend Existing SSI" },
+        { "value": "DEACTIVATE_SSI", "label": "Deactivate SSI" },
+        { "value": "ADD_CORRESPONDENT", "label": "Add Correspondent / Agent" }
+      ]
+    },
+    {
+      "key": "asset_class",
+      "label": "Asset Class",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "options": [
+        { "value": "FIXED_INCOME", "label": "Fixed Income / Rates" },
+        { "value": "EQUITIES", "label": "Cash Equities" },
+        { "value": "FX", "label": "FX Spot / Forward" },
+        { "value": "OTC_DERIVATIVES", "label": "OTC Derivatives" },
+        { "value": "REPOS", "label": "Repos / Securities Lending" }
+      ]
+    },
+    {
+      "key": "counterparty_id",
+      "label": "Client / Counterparty (derived from Account)",
+      "dataType": "entity_lookup",
+      "componentType": "entity_lookup",
+      "required": false,
+      "promotedColumn": "counterparty_id",
+      "lookupSource": { "sourceKey": "counterparties", "dependsOn": ["legal_entity_id"], "searchable": true }
+    },
+    {
+      "key": "account_code",
+      "label": "Counterparty / Account",
+      "helpText": "Search by counterparty name, code, LEI, MDM ID, account code, or ALERT ID and select an account.",
+      "dataType": "entity_lookup",
+      "componentType": "account_lookup",
+      "required": true,
+      "promotedColumn": "account_code",
+      "lookupSource": { "sourceKey": "accounts", "searchable": true, "autoFill": { "counterparty_id": "customerCode" } }
+    },
+    {
+      "key": "effective_date",
+      "label": "Effective Date",
+      "dataType": "date",
+      "componentType": "settlement_date",
+      "required": true,
+      "promotedColumn": "settlement_date",
+      "validation": { "calendarWarningCode": "TARGET2" }
+    },
+    {
+      "key": "has_pending_trade",
+      "label": "Impacts Pending Trade Settlement (T+1 / T+2)?",
+      "dataType": "boolean",
+      "componentType": "checkbox",
+      "defaultValue": false
+    },
+    {
+      "key": "linked_trade_id",
+      "label": "Linked Trade ID",
+      "dataType": "string",
+      "componentType": "text",
+      "required": false,
+      "promotedColumn": "trade_id",
+      "placeholder": "e.g., TRD-2026-884120"
+    },
+    {
+      "key": "settlement_currency",
+      "label": "Settlement Currency (ISO 4217)",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "promotedColumn": "currency",
+      "options": [
+        { "value": "USD", "label": "USD" },
+        { "value": "EUR", "label": "EUR" },
+        { "value": "GBP", "label": "GBP" },
+        { "value": "JPY", "label": "JPY" },
+        { "value": "CHF", "label": "CHF" }
+      ]
+    },
+    {
+      "key": "settlement_venue",
+      "label": "CSD / Settlement Venue",
+      "dataType": "enum",
+      "componentType": "select",
+      "required": true,
+      "promotedColumn": "settlement_venue",
+      "options": [
+        { "value": "DTCC", "label": "DTCC / DTC" },
+        { "value": "EUROCLEAR", "label": "Euroclear Bank" },
+        { "value": "CLEARSTREAM", "label": "Clearstream Banking" },
+        { "value": "CREST", "label": "Euroclear UK (CREST)" },
+        { "value": "FEDWIRE", "label": "Fedwire Securities" }
+      ]
+    },
+    {
+      "key": "pset_bic",
+      "label": "PSET BIC (ISO 9362)",
+      "dataType": "string",
+      "componentType": "bic_swift",
+      "required": true,
+      "validation": { "pattern": "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$" }
+    },
+    {
+      "key": "depository_bic",
+      "label": "Custodian / Agent BIC",
+      "dataType": "string",
+      "componentType": "bic_swift",
+      "required": true,
+      "validation": { "pattern": "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$" }
+    },
+    {
+      "key": "dtc_participant_id",
+      "label": "DTC Participant ID",
+      "dataType": "string",
+      "componentType": "text",
+      "validation": { "pattern": "^[0-9]{4}$" }
+    },
+    {
+      "key": "agent_account_number",
+      "label": "Agent Account / IBAN",
+      "dataType": "string",
+      "componentType": "text",
+      "required": true,
+      "access": {
+        "visibility": "ALL",
+        "classification": "PII_SENSITIVE",
+        "readPermissions": ["request:field:read_bank_details"],
+        "writePermissions": ["request:field:write_bank_details"],
+        "maskPattern": "**** **** **** {last4}"
+      }
+    },
+    {
+      "key": "beneficiary_changed",
+      "label": "Changes Beneficiary Name / Bank Account?",
+      "dataType": "boolean",
+      "componentType": "checkbox",
+      "defaultValue": false
+    },
+    {
+      "key": "affected_accounts",
+      "label": "Affected Sub-Account Codes",
+      "dataType": "repeatable_grid",
+      "componentType": "repeatable_grid",
+      "required": true,
+      "gridColumns": [
+        { "key": "account_code", "label": "Account Code", "dataType": "string", "componentType": "text", "required": true },
+        { "key": "fund_name", "label": "Fund / Legal Name", "dataType": "string", "componentType": "text", "required": true },
+        { "key": "alert_acronym", "label": "ALERT Acronym (Optional)", "dataType": "string", "componentType": "text" }
+      ]
+    },
+    {
+      "key": "business_justification",
+      "label": "Change Reason / Notes",
+      "dataType": "string",
+      "componentType": "textarea",
+      "required": true,
+      "validation": { "minLength": 10, "maxLength": 2000 }
+    }
+  ],
+  "rules": [
+    {
+      "id": "rule_show_linked_trade",
+      "description": "Require linked trade ID when request impacts a pending settlement.",
+      "when": { "field": "has_pending_trade", "op": "eq", "value": true },
+      "then": [
+        { "action": "show", "target": "linked_trade_id" },
+        { "action": "require", "target": "linked_trade_id" }
+      ]
+    },
+    {
+      "id": "rule_hide_linked_trade",
+      "when": { "field": "has_pending_trade", "op": "neq", "value": true },
+      "then": [{ "action": "hide", "target": "linked_trade_id" }]
+    },
+    {
+      "id": "rule_dtc_participant",
+      "description": "Show and require 4-digit DTC participant ID only when settling at DTCC.",
+      "when": { "field": "settlement_venue", "op": "eq", "value": "DTCC" },
+      "then": [
+        { "action": "show", "target": "dtc_participant_id" },
+        { "action": "require", "target": "dtc_participant_id" }
+      ]
+    },
+    {
+      "id": "rule_hide_dtc_participant",
+      "when": { "field": "settlement_venue", "op": "neq", "value": "DTCC" },
+      "then": [{ "action": "hide", "target": "dtc_participant_id" }]
+    },
+    {
+      "id": "rule_callback_warning",
+      "description": "Warn submitter about mandatory recorded callback when beneficiary changes.",
+      "when": { "field": "beneficiary_changed", "op": "eq", "value": true },
+      "then": [
+        {
+          "action": "showWarningBanner",
+          "target": "sec_market",
+          "message": "Beneficiary changes require an independent recorded callback and authorized signatory verification before four-eyes approval."
+        }
+      ]
+    }
+  ],
+  "documentRequirements": [
+    {
+      "documentType": "SSI_CONFIRMATION_LETTER",
+      "label": "Client SSI Confirmation Letter",
+      "description": "Signed client letterhead or authenticated SWIFT/ALERT reference.",
+      "required": true,
+      "verificationChecklist": [
+        { "checkKey": "letterhead_valid", "label": "Client letterhead matches counterparty legal name" },
+        { "checkKey": "dated_recent", "label": "Document dated within 90 days" },
+        { "checkKey": "bic_account_match", "label": "BIC / IBAN / account number match request form exactly" }
+      ]
+    },
+    {
+      "documentType": "AUTHORIZED_SIGNATORY_EVIDENCE",
+      "label": "Authorized Signatory Mandate Evidence",
+      "required": false,
+      "when": { "any": [{ "field": "update_type", "op": "eq", "value": "NEW_SSI" }, { "field": "beneficiary_changed", "op": "eq", "value": true }] },
+      "verificationChecklist": [
+        { "checkKey": "signatory_authorized", "label": "Signatory matches active board resolution / mandate" }
+      ]
+    },
+    {
+      "documentType": "CALLBACK_EVIDENCE",
+      "label": "Recorded Callback Verification Log",
+      "required": false,
+      "when": { "field": "beneficiary_changed", "op": "eq", "value": true },
+      "verificationChecklist": [
+        { "checkKey": "pre_registered_number", "label": "Callback dialed to pre-registered phone number (not letter)" },
+        { "checkKey": "independent_caller", "label": "Caller is independent from request submitter" }
+      ]
+    }
+  ],
+  "summaryBadges": ["update_type", "asset_class", "account_code", "settlement_currency", "settlement_venue"]
+}

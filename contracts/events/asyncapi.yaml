@@ -1,0 +1,446 @@
+asyncapi: 3.0.0
+info:
+  title: SRT Domain Events Bus (RabbitMQ)
+  version: 1.0.0
+  description: |
+    AsyncAPI 3.0 contract for all asynchronous events flowing over RabbitMQ topic exchange
+    `srt.events.v1` using CloudEvents v1.0 JSON envelopes. All producers persist to a
+    transactional outbox (`outbox_events`); all consumers deduplicate using `inbox_processed_events`.
+    Poison messages route to dead-letter exchange `srt.dlx.v1` (`q.dlq.srt.v1`).
+servers:
+  rabbitmqLocal:
+    host: rabbitmq:5672
+    protocol: amqp
+    description: Local Docker / internal Kubernetes RabbitMQ cluster
+defaultContentType: application/json
+channels:
+  request.case.created.v1:
+    address: request.case.created.v1
+    messages:
+      caseCreated:
+        $ref: "#/components/messages/RequestCaseCreated"
+  request.case.status_changed.v1:
+    address: request.case.status_changed.v1
+    messages:
+      caseStatusChanged:
+        $ref: "#/components/messages/RequestCaseStatusChanged"
+  request.case.reassigned.v1:
+    address: request.case.reassigned.v1
+    messages:
+      caseReassigned:
+        $ref: "#/components/messages/RequestCaseReassigned"
+  request.case.ping_pong_alert.v1:
+    address: request.case.ping_pong_alert.v1
+    messages:
+      pingPongAlert:
+        $ref: "#/components/messages/RequestPingPongAlert"
+  request.case.sla_warning.v1:
+    address: request.case.sla_warning.v1
+    messages:
+      slaWarning:
+        $ref: "#/components/messages/RequestSlaWarning"
+  workflow.sla.warning.v1:
+    address: workflow.sla.warning.v1
+    messages:
+      slaWarning:
+        $ref: "#/components/messages/WorkflowSlaMilestone"
+  workflow.sla.breached.v1:
+    address: workflow.sla.breached.v1
+    messages:
+      slaBreached:
+        $ref: "#/components/messages/WorkflowSlaMilestone"
+  workflow.instance.started.v1:
+    address: workflow.instance.started.v1
+    messages:
+      workflowStarted:
+        $ref: "#/components/messages/WorkflowInstanceStarted"
+  workflow.task.completed.v1:
+    address: workflow.task.completed.v1
+    messages:
+      taskCompleted:
+        $ref: "#/components/messages/WorkflowTaskCompleted"
+  workflow.task.rejected.v1:
+    address: workflow.task.rejected.v1
+    messages:
+      taskRejected:
+        $ref: "#/components/messages/WorkflowTaskRejected"
+  workflow.task.reassigned.v1:
+    address: workflow.task.reassigned.v1
+    messages:
+      taskReassigned:
+        $ref: "#/components/messages/WorkflowTaskReassigned"
+  document.file.scan_requested.v1:
+    address: document.file.scan_requested.v1
+    messages:
+      scanRequested:
+        $ref: "#/components/messages/DocumentScanRequested"
+  document.file.verified.v1:
+    address: document.file.verified.v1
+    messages:
+      fileVerified:
+        $ref: "#/components/messages/DocumentFileVerified"
+  document.file.rejected.v1:
+    address: document.file.rejected.v1
+    messages:
+      fileRejected:
+        $ref: "#/components/messages/DocumentFileRejected"
+  document.file.quarantined.v1:
+    address: document.file.quarantined.v1
+    messages:
+      fileQuarantined:
+        $ref: "#/components/messages/DocumentFileQuarantined"
+  catalog.form_schema.published.v1:
+    address: catalog.form_schema.published.v1
+    messages:
+      schemaPublished:
+        $ref: "#/components/messages/CatalogSchemaPublished"
+  catalog.workflow_template.published.v1:
+    address: catalog.workflow_template.published.v1
+    messages:
+      templatePublished:
+        $ref: "#/components/messages/CatalogTemplatePublished"
+  entitlement.barrier.revoked.v1:
+    address: entitlement.barrier.revoked.v1
+    messages:
+      barrierRevoked:
+        $ref: "#/components/messages/EntitlementBarrierRevoked"
+  entitlement.membership.changed.v1:
+    address: entitlement.membership.changed.v1
+    messages:
+      membershipChanged:
+        $ref: "#/components/messages/EntitlementMembershipChanged"
+  entitlement.authz.denied.v1:
+    address: entitlement.authz.denied.v1
+    messages:
+      authzDenied:
+        $ref: "#/components/messages/EntitlementAuthzDenied"
+
+operations:
+  publishCaseCreated:
+    action: send
+    channel: { $ref: "#/channels/request.case.created.v1" }
+  consumeCaseCreatedForWorkflow:
+    action: receive
+    channel: { $ref: "#/channels/request.case.created.v1" }
+  publishCaseReassigned:
+    action: send
+    channel: { $ref: "#/channels/request.case.reassigned.v1" }
+  publishDocumentVerified:
+    action: send
+    channel: { $ref: "#/channels/document.file.verified.v1" }
+  publishBarrierRevoked:
+    action: send
+    channel: { $ref: "#/channels/entitlement.barrier.revoked.v1" }
+
+components:
+  schemas:
+    EnvelopeBase:
+      type: object
+      required: [specversion, id, source, type, subject, time, datacontenttype, srtcorrelationid, srtactorid, srttenantid, srtsensitivity, srtbarriertags, srtaggregateversion, data]
+      properties:
+        specversion: { type: string, const: "1.0" }
+        id: { type: string, format: uuid }
+        source: { type: string }
+        type: { type: string }
+        subject: { type: string }
+        time: { type: string, format: date-time }
+        datacontenttype: { type: string, const: "application/json" }
+        srtcorrelationid: { type: string, format: uuid }
+        srttraceparent: { type: string, nullable: true }
+        srtactorid: { type: string, format: uuid }
+        srtonbehalfof: { type: string, format: uuid, nullable: true }
+        srtorgid: { type: string, format: uuid, nullable: true }
+        srttenantid: { type: string, format: uuid }
+        srtsensitivity: { type: string }
+        srtbarriertags: { type: array, items: { type: string } }
+        srtaggregateversion: { type: integer }
+  messages:
+    RequestCaseCreated:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, requestNumber, requestTypeCode, formSchemaVersionId, workflowTemplateVersionId, ownerOrgId, ownerTeamId, ownerQueueId, priority]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  requestNumber: { type: string }
+                  requestTypeCode: { type: string }
+                  formSchemaVersionId: { type: string, format: uuid }
+                  workflowTemplateVersionId: { type: string, format: uuid }
+                  ownerOrgId: { type: string, format: uuid }
+                  ownerTeamId: { type: string, format: uuid }
+                  ownerQueueId: { type: string, format: uuid }
+                  priority: { type: string }
+                  slaDueAt: { type: string, format: date-time }
+                  routingAttributes: { type: object, additionalProperties: true, description: "Non-PII AST fields used for conditional task activation" }
+    RequestCaseStatusChanged:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, previousStatus, newStatus, reasonCode]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  previousStatus: { type: string }
+                  newStatus: { type: string }
+                  reasonCode: { type: string }
+    RequestCaseReassigned:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, fromQueueId, fromTeamId, toQueueId, toTeamId, reasonCode, taskCascadePolicy, reassignmentCount]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  fromQueueId: { type: string, format: uuid }
+                  fromTeamId: { type: string, format: uuid }
+                  toQueueId: { type: string, format: uuid }
+                  toTeamId: { type: string, format: uuid }
+                  toAssigneeUserId: { type: string, format: uuid, nullable: true }
+                  acceptanceMode: { type: string, enum: [DIRECT, ACCEPT_REQUIRED] }
+                  reasonCode: { type: string }
+                  taskCascadePolicy: { type: string }
+                  reassignmentCount: { type: integer }
+    RequestPingPongAlert:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, requestNumber, reassignmentCount, visitedQueueIds]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  requestNumber: { type: string }
+                  reassignmentCount: { type: integer }
+                  visitedQueueIds: { type: array, items: { type: string, format: uuid } }
+    RequestSlaWarning:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, requestNumber, thresholdPercent, ownerQueueId, slaDueAt]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  requestNumber: { type: string }
+                  thresholdPercent: { type: integer, enum: [75, 90, 100] }
+                  ownerQueueId: { type: string, format: uuid }
+                  slaDueAt: { type: string, format: date-time }
+    WorkflowSlaMilestone:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [requestId, requestNumber, thresholdPct, businessCalendarCode, breached]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  requestNumber: { type: string }
+                  thresholdPct: { type: integer, enum: [75, 90, 100] }
+                  slaDueAt: { type: string, format: date-time, nullable: true }
+                  businessCalendarCode: { type: string }
+                  breached: { type: boolean }
+    WorkflowInstanceStarted:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [workflowId, requestId, templateVersionId, taskCount]
+                properties:
+                  workflowId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  templateVersionId: { type: string, format: uuid }
+                  taskCount: { type: integer }
+    WorkflowTaskCompleted:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [workflowId, taskId, taskCode, requestId, completedByUserId, workflowCompleted]
+                properties:
+                  workflowId: { type: string, format: uuid }
+                  taskId: { type: string, format: uuid }
+                  taskCode: { type: string }
+                  requestId: { type: string, format: uuid }
+                  completedByUserId: { type: string, format: uuid }
+                  workflowCompleted: { type: boolean }
+                  nextReadyTaskCodes: { type: array, items: { type: string } }
+    WorkflowTaskRejected:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [workflowId, taskId, taskCode, requestId, reasonCode, reopenedTaskCode]
+                properties:
+                  workflowId: { type: string, format: uuid }
+                  taskId: { type: string, format: uuid }
+                  taskCode: { type: string }
+                  requestId: { type: string, format: uuid }
+                  reasonCode: { type: string }
+                  reopenedTaskCode: { type: string }
+    WorkflowTaskReassigned:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [taskId, requestId, fromQueueId, toQueueId, reasonCode]
+                properties:
+                  taskId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  fromQueueId: { type: string, format: uuid }
+                  toQueueId: { type: string, format: uuid }
+                  reasonCode: { type: string }
+    DocumentScanRequested:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [documentId, requestId, objectKey, sha256Hex, contentType, sizeBytes]
+                properties:
+                  documentId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  objectKey: { type: string }
+                  sha256Hex: { type: string }
+                  contentType: { type: string }
+                  sizeBytes: { type: integer }
+    DocumentFileVerified:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [documentId, requestId, documentType, verifiedByUserId]
+                properties:
+                  documentId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  taskId: { type: string, format: uuid, nullable: true }
+                  documentType: { type: string }
+                  verifiedByUserId: { type: string, format: uuid }
+    DocumentFileRejected:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [documentId, requestId, documentType, rejectionReason]
+                properties:
+                  documentId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  taskId: { type: string, format: uuid, nullable: true }
+                  documentType: { type: string }
+                  rejectionReason: { type: string }
+    DocumentFileQuarantined:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [documentId, requestId, threatSignature]
+                properties:
+                  documentId: { type: string, format: uuid }
+                  requestId: { type: string, format: uuid }
+                  threatSignature: { type: string }
+    CatalogSchemaPublished:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [formSchemaVersionId, requestTypeCode, versionNumber, checksumSha256]
+                properties:
+                  formSchemaVersionId: { type: string, format: uuid }
+                  requestTypeCode: { type: string }
+                  versionNumber: { type: integer }
+                  checksumSha256: { type: string }
+    CatalogTemplatePublished:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [workflowTemplateVersionId, requestTypeCode, versionNumber]
+                properties:
+                  workflowTemplateVersionId: { type: string, format: uuid }
+                  requestTypeCode: { type: string }
+                  versionNumber: { type: integer }
+    EntitlementBarrierRevoked:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [userId, barrierCode, newPolicyEpoch]
+                properties:
+                  userId: { type: string, format: uuid }
+                  barrierCode: { type: string }
+                  newPolicyEpoch: { type: integer }
+    EntitlementMembershipChanged:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [affectedUserIds, queueId, newGlobalEpoch]
+                properties:
+                  affectedUserIds: { type: array, items: { type: string, format: uuid } }
+                  queueId: { type: string, format: uuid }
+                  newGlobalEpoch: { type: integer }
+    EntitlementAuthzDenied:
+      payload:
+        allOf:
+          - $ref: "#/components/schemas/EnvelopeBase"
+          - type: object
+            properties:
+              data:
+                type: object
+                required: [actorUserId, permission, resourceType, reasonCode]
+                properties:
+                  actorUserId: { type: string, format: uuid }
+                  permission: { type: string }
+                  resourceType: { type: string }
+                  resourceId: { type: string, nullable: true }
+                  reasonCode: { type: string }

@@ -1,0 +1,16 @@
+[project]
+name = "srt-common"
+version = "0.1.0"
+description = "Thin shared cross-cutting helpers for SRT Python microservices (no domain ORM models)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "pyjwt[crypto]>=2.9.0",
+    "aio-pika>=9.4.0",
+    "sqlalchemy[asyncio]>=2.0.35",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
