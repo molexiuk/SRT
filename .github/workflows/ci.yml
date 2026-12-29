@@ -125,11 +125,11 @@ jobs:
       - name: Boot SRT Compose stack
         run: docker compose -f infra/docker-compose.yml up -d --build --wait
 
-      - name: Verify fail-closed PostgreSQL RLS across all 10 DBs
-        run: docker exec -i srt-platform-org-entitlement-service-1 python - < tests/integration/verify_rls_live.py
-
       - name: Verify cross-tenant isolation across all services, Redis, S3, and SSE
         run: docker exec -i srt-platform-org-entitlement-service-1 python - < tests/integration/test_multitenancy_isolation.py
+
+      - name: Verify fail-closed PostgreSQL RLS across all 10 DBs
+        run: docker exec -i srt-platform-org-entitlement-service-1 python - < tests/integration/verify_rls_live.py
 
       - name: Tear down Compose stack
         if: always()

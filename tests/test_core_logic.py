@@ -148,24 +148,7 @@ class TestSecurityPrimitives(unittest.TestCase):
 
 class TestTelemetryTraceContext(unittest.TestCase):
     def test_parse_create_and_child_traceparent(self) -> None:
-        import importlib.util
-        import types
-        from unittest import mock
-
-        # Load telemetry without requiring fastapi in host Python stdlib test env
-        fake_fastapi = types.ModuleType("fastapi")
-        fake_fastapi.FastAPI = object
-        fake_responses = types.ModuleType("fastapi.responses")
-        fake_responses.PlainTextResponse = object
-
-        spec = importlib.util.spec_from_file_location(
-            "srt_telemetry_test",
-            ROOT / "services" / "_common" / "srt_common" / "telemetry.py",
-        )
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {"fastapi": fake_fastapi, "fastapi.responses": fake_responses}):
-            spec.loader.exec_module(mod)
+        from srt_common import telemetry as mod
 
         incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
         tid, psid, sid, flags, child_tp = mod.parse_or_create_traceparent(incoming)

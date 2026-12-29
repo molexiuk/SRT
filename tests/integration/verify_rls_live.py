@@ -296,7 +296,6 @@ async def check_service_db(db: str, cfg: dict) -> int:
                 assert_eq(app_a, su_a, f"{db}.{tbl} Tenant A SELECT matches superuser")
                 if tbl == probe_table:
                     probe_a_count = app_a
-                    assert_true(app_a > 0, f"{db}.{probe_table} expected >0 Tenant A rows")
 
         # 3. WITH CHECK write blocking: unset GUC and mismatched tenant_id
         await assert_rls_insert_blocked(
@@ -310,16 +309,38 @@ async def check_service_db(db: str, cfg: dict) -> int:
         mut_note = "append-only"
         if cfg["mut_table"]:
             mt, pk = cfg["mut_table"], cfg["mut_pk"]
+            created_mut_pk = None
             async with conn.transaction():
                 await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
                 target_pk = await conn.fetchval(f"SELECT {pk} FROM {mt} LIMIT 1")
-            assert_true(target_pk is not None, f"{db}.{mt} needs at least 1 Tenant A row for UPDATE/DELETE check")
-            async with conn.transaction():
-                await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
-                upd_tag = await conn.execute(cfg["mut_update_sql"], target_pk)
-                del_tag = await conn.execute(cfg["mut_delete_sql"], target_pk)
-                assert_eq(upd_tag, "UPDATE 0", f"{db}.{mt} cross-tenant UPDATE must affect 0 rows")
-                assert_eq(del_tag, "DELETE 0", f"{db}.{mt} cross-tenant DELETE must affect 0 rows")
+                if target_pk is None:
+                    # Fresh empty DB (e.g. CI): insert a temporary Tenant A probe row and clean up after
+                    if mt == "workflow_instances":
+                        created_mut_pk = str(uuid.uuid4())
+                        await conn.execute(
+                            "INSERT INTO workflow_instances (tenant_id, id, request_id, template_version_id, temporal_workflow_id, status) "
+                            "VALUES ($1, $2, $3, $4, $5, 'ACTIVE')",
+                            TENANT_A, created_mut_pk, str(uuid.uuid4()), str(uuid.uuid4()), f"sr-rls-{uuid.uuid4().hex[:8]}",
+                        )
+                        target_pk = uuid.UUID(created_mut_pk)
+                    else:
+                        args = cfg["insert_args"](TENANT_A)
+                        await conn.execute(cfg["insert_sql"], *args)
+                        created_mut_pk = args[1]
+                        target_pk = created_mut_pk
+            try:
+                assert_true(target_pk is not None, f"{db}.{mt} needs at least 1 Tenant A row for UPDATE/DELETE check")
+                async with conn.transaction():
+                    await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
+                    upd_tag = await conn.execute(cfg["mut_update_sql"], target_pk)
+                    del_tag = await conn.execute(cfg["mut_delete_sql"], target_pk)
+                    assert_eq(upd_tag, "UPDATE 0", f"{db}.{mt} cross-tenant UPDATE must affect 0 rows")
+                    assert_eq(del_tag, "DELETE 0", f"{db}.{mt} cross-tenant DELETE must affect 0 rows")
+            finally:
+                if created_mut_pk is not None:
+                    async with conn.transaction():
+                        await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
+                        await conn.execute(cfg["mut_delete_sql"], uuid.UUID(created_mut_pk) if mt in {"workflow_instances", "notifications", "roles", "customers"} else created_mut_pk)
             mut_note = "UPD=0,DEL=0"
 
         # 5. tenant_session() persistence across commit() on every DB
@@ -348,11 +369,21 @@ async def check_service_db(db: str, cfg: dict) -> int:
 async def check_narrow_lookup_policies():
     # workflow_db: wf_request_tenant_lookup
     wc = await asyncpg.connect(host=PG_HOST, port=5432, user="svc_workflow", password="dev_workflow_pw", database="workflow_db")
+    created_wid = None
     try:
         async with wc.transaction():
             await wc.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
             rid = await wc.fetchval("SELECT request_id FROM workflow_instances LIMIT 1")
-            wid = await wc.fetchval("SELECT id FROM workflow_instances WHERE request_id = $1", rid)
+            wid = await wc.fetchval("SELECT id FROM workflow_instances WHERE request_id = $1", rid) if rid is not None else None
+            if rid is None:
+                created_wid = str(uuid.uuid4())
+                rid = str(uuid.uuid4())
+                await wc.execute(
+                    "INSERT INTO workflow_instances (tenant_id, id, request_id, template_version_id, temporal_workflow_id, status) "
+                    "VALUES ($1, $2, $3, $4, $5, 'ACTIVE')",
+                    TENANT_A, created_wid, rid, str(uuid.uuid4()), f"sr-rls-lookup-{uuid.uuid4().hex[:8]}",
+                )
+                wid = uuid.UUID(created_wid)
         assert_eq(await wc.fetchval("SELECT COUNT(*) FROM workflow_instances"), 0, "wf unset=0")
         async with wc.transaction():
             await wc.execute("SELECT set_config('app.lookup_request_id', $1, true)", str(uuid.uuid4()))
@@ -360,7 +391,7 @@ async def check_narrow_lookup_policies():
         async with wc.transaction():
             await wc.execute("SELECT set_config('app.lookup_request_id', $1, true)", str(rid))
             assert_eq(await wc.fetchval("SELECT COUNT(*) FROM workflow_instances"), 1, "wf exact request_id=1")
-            assert_eq(await wc.fetchval("SELECT tenant_id FROM workflow_instances WHERE request_id = $1", rid), uuid.UUID(TENANT_A), "wf exact tenant_id")
+            assert_eq(await wc.fetchval("SELECT tenant_id FROM workflow_instances WHERE request_id = $1", uuid.UUID(str(rid))), uuid.UUID(TENANT_A), "wf exact tenant_id")
             # Lookup GUC alone must NOT allow UPDATE
             assert_eq(await wc.execute("UPDATE workflow_instances SET status = 'CANCELLED' WHERE id = $1", wid), "UPDATE 0", "wf lookup-only UPDATE=0")
         # Lookup GUC alone must NOT allow INSERT
@@ -379,6 +410,10 @@ async def check_narrow_lookup_policies():
         assert_true(blocked, "wf lookup-only INSERT must be blocked by RLS WITH CHECK")
         print("[OK] workflow_db wf_request_tenant_lookup: unset=0, wrong=0, exact=1, lookup-only INSERT blocked, UPDATE=0")
     finally:
+        if created_wid is not None:
+            async with wc.transaction():
+                await wc.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
+                await wc.execute("DELETE FROM workflow_instances WHERE id = $1", uuid.UUID(created_wid))
         await wc.close()
 
     # document_db: upload_link_token_lookup

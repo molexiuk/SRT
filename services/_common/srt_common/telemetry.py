@@ -16,9 +16,6 @@ import urllib.request
 from contextvars import ContextVar, Token
 from typing import Any
 
-from fastapi import FastAPI
-from fastapi.responses import PlainTextResponse
-
 logger = logging.getLogger(__name__)
 
 _TRACEPARENT_RE = re.compile(
@@ -388,8 +385,10 @@ def render_prometheus_metrics() -> str:
     return "\n".join(lines) + "\n"
 
 
-def configure_telemetry(app: FastAPI, service_name: str) -> None:
+def configure_telemetry(app: Any, service_name: str) -> None:
     """Configure service telemetry metadata, optional OTLP exporter, and /metrics route."""
+    from fastapi.responses import PlainTextResponse
+
     global _service_name, _environment
     _service_name = service_name
     _environment = os.getenv("APP_ENV", "local")

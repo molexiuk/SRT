@@ -8,6 +8,7 @@ Tenant B rows at the end (never modifies Tenant A rows or SR-2026-001020).
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -277,6 +278,8 @@ async def main():
     await cleanup_tenant_b()
     await check_alembic_versions()
     uid = await seed_tenant_b()
+    created_ta_req_id = None
+    created_ta_doc_id = None
     # Grab one Tenant A idempotency row cleanup helper
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -354,13 +357,37 @@ async def main():
             print("[OK] Catalog isolation verified")
 
             # 4. Request isolation
-            req_a = (await client.get(f"{URLS['request']}/v1/requests", headers=hdr_a)).json()["items"] if False else []
             c_req = await pg_conn("request_db")
             try:
-                sr_1020_id = str(await c_req.fetchval("SELECT id FROM service_requests WHERE request_number = 'SR-2026-001020'"))
+                sr_row = await c_req.fetchval("SELECT id FROM service_requests WHERE request_number = 'SR-2026-001020'")
+                if sr_row is None:
+                    sr_row = await c_req.fetchval("SELECT id FROM service_requests WHERE tenant_id = $1 LIMIT 1", TENANT_A)
+                if sr_row is None:
+                    # Fresh CI DB: seed a minimal temporary Tenant A request row for cross-tenant isolation assertions
+                    created_ta_req_id = str(uuid.uuid4())
+                    await c_req.execute(
+                        """
+                        INSERT INTO service_requests (
+                            tenant_id, id, request_number, request_type_code, asset_class_code, title, status, priority,
+                            form_schema_version_id, workflow_template_ver_id, requester_user_id, requester_org_id,
+                            legal_entity_id, owner_org_id, owner_team_id, owner_queue_id, acceptance_status, payload_jsonb
+                        ) VALUES (
+                            $1, $2, $3, 'CM.SSI_UPDATE', $4, 'CI Tenant A Probe', 'OPEN', 'NORMAL',
+                            $5, $6, $7, $8,
+                            $8, $8, $9, $10, 'NONE', '{}'::jsonb
+                        )
+                        """,
+                        TENANT_A, created_ta_req_id, f"SR-CI-{uuid.uuid4().hex[:8].upper()}",
+                        ta_ssi.get("assetClassCode") or "EQUITIES",
+                        ta_ssi["activeFormVersionId"], ta_ssi["activeWorkflowVersionId"],
+                        uid, qa[0]["orgUnitId"], qa[0]["teamId"], qa[0]["id"],
+                    )
+                    sr_1020_id = created_ta_req_id
+                else:
+                    sr_1020_id = str(sr_row)
             finally:
                 await c_req.close()
-            assert_eq((await client.get(f"{URLS['request']}/v1/requests/{sr_1020_id}", headers=hdr_b)).status_code, 404, "Tenant B cannot read SR-2026-001020")
+            assert_eq((await client.get(f"{URLS['request']}/v1/requests/{sr_1020_id}", headers=hdr_b)).status_code, 404, "Tenant B cannot read Tenant A request")
             rcb = (await client.get(f"{URLS['request']}/v1/reassignment-reason-codes", headers=hdr_b)).json()["items"]
             assert_eq([x["label"] for x in rcb], ["TB Capacity Balance"], "Tenant B reason codes isolated")
             print("[OK] Request isolation verified")
@@ -373,8 +400,27 @@ async def main():
 
             # 6. Document isolation + S3 prefix + upload link binding
             docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
+            if created_ta_req_id is not None and not docs_a:
+                ta_intent = await client.post(
+                    f"{URLS['document']}/v1/documents/upload-intent",
+                    headers=hdr_a,
+                    json={
+                        "requestId": sr_1020_id,
+                        "documentType": "SSI_CONFIRMATION_LETTER",
+                        "fileName": "ta-ci-probe.pdf",
+                        "contentType": "application/pdf",
+                        "sizeBytes": 128,
+                        "sha256Hex": "b" * 64,
+                    },
+                )
+                assert_eq(ta_intent.status_code, 201, f"Tenant A CI probe doc intent: {ta_intent.text}")
+                created_ta_doc_id = ta_intent.json()["documentId"]
+                docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
             docs_b = (await client.get(f"{URLS['document']}/v1/documents", headers=hdr_b)).json()["items"]
-            assert_true(len(docs_a) >= 3, "SR-2026-001020 still has its 3 active docs")
+            if created_ta_req_id is None:
+                assert_true(len(docs_a) >= 3, "SR-2026-001020 still has its 3 active docs")
+            else:
+                assert_true(len(docs_a) >= 1, "Tenant A CI probe doc visible to Tenant A")
             assert_eq(len(docs_b), 0, "Tenant B sees zero Tenant A docs")
             assert_eq((await client.get(f"{URLS['document']}/v1/documents/{docs_a[0]['id']}", headers=hdr_b)).status_code, 404, "Tenant B cannot read Tenant A doc")
 
@@ -445,9 +491,10 @@ async def main():
             p_items = (await client.get(f"{URLS['identity']}/dev/personas")).json()["items"]
             comp_pid = next((p["persona_id"] for p in p_items if "compliance" in p["persona_id"].lower() or "admin" in p["persona_id"].lower()), p_items[0]["persona_id"])
             comp_tok = (await client.post(f"{URLS['identity']}/dev/personas/login", json={"personaId": comp_pid})).json()["access_token"]
+            cur_month = datetime.now(timezone.utc).strftime("%Y-%m")
             ver_resp = await client.post(
                 f"{URLS['audit']}/v1/audit/integrity/verify",
-                json={"partitionMonth": "2026-12"},
+                json={"partitionMonth": cur_month},
                 headers={"Authorization": f"Bearer {comp_tok}", "X-Tenant-Id": TENANT_A},
             )
             assert_eq(ver_resp.status_code, 200, f"Tenant A audit verify status: {ver_resp.text}")
@@ -497,8 +544,16 @@ async def main():
         c_req = await pg_conn("request_db")
         try:
             await c_req.execute("DELETE FROM idempotency_keys WHERE idempotency_key = 'idem-shared-key' AND tenant_id = $1", TENANT_A)
+            if created_ta_req_id is not None:
+                await c_req.execute("DELETE FROM service_requests WHERE id = $1 AND tenant_id = $2", created_ta_req_id, TENANT_A)
         finally:
             await c_req.close()
+        if created_ta_doc_id is not None:
+            c_doc = await pg_conn("document_db")
+            try:
+                await c_doc.execute("DELETE FROM documents WHERE id = $1 AND tenant_id = $2", created_ta_doc_id, TENANT_A)
+            finally:
+                await c_doc.close()
         r = aioredis.from_url("redis://redis:6379/0", decode_responses=True)
         keys = [k async for k in r.scan_iter(match=f"srt:ent:{TENANT_B}:*")]
         if keys:
