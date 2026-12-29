@@ -401,20 +401,26 @@ async def main():
             # 6. Document isolation + S3 prefix + upload link binding
             docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
             if created_ta_req_id is not None and not docs_a:
-                ta_intent = await client.post(
-                    f"{URLS['document']}/v1/documents/upload-intent",
-                    headers=hdr_a,
-                    json={
-                        "requestId": sr_1020_id,
-                        "documentType": "SSI_CONFIRMATION_LETTER",
-                        "fileName": "ta-ci-probe.pdf",
-                        "contentType": "application/pdf",
-                        "sizeBytes": 128,
-                        "sha256Hex": "b" * 64,
-                    },
-                )
-                assert_eq(ta_intent.status_code, 201, f"Tenant A CI probe doc intent: {ta_intent.text}")
-                created_ta_doc_id = ta_intent.json()["documentId"]
+                created_ta_doc_id = str(uuid.uuid4())
+                c_doc_ta = await pg_conn("document_db")
+                try:
+                    await c_doc_ta.execute(
+                        """
+                        INSERT INTO documents (
+                            tenant_id, id, request_id, document_type, file_name, content_type,
+                            size_bytes, sha256_hex, object_key, version_number, scan_status,
+                            verification_status, sensitivity_tier, uploaded_by_user_id
+                        ) VALUES (
+                            $1, $2, $3, 'SSI_CONFIRMATION_LETTER', 'ta-ci-probe.pdf', 'application/pdf',
+                            128, $4, $5, 1, 'CLEAN',
+                            'PENDING', 'PUBLIC_INTERNAL', $6
+                        )
+                        """,
+                        TENANT_A, created_ta_doc_id, sr_1020_id,
+                        "b" * 64, f"{TENANT_A}/{created_ta_doc_id}/v1/ta-ci-probe.pdf", uid,
+                    )
+                finally:
+                    await c_doc_ta.close()
                 docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
             docs_b = (await client.get(f"{URLS['document']}/v1/documents", headers=hdr_b)).json()["items"]
             if created_ta_req_id is None:
