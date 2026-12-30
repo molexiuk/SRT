@@ -15,9 +15,10 @@ flowchart LR
 
 1. **Edge & Transport:** TLS 1.3 externally, mTLS internally (Istio/Linkerd in prod; isolated Docker bridge network in dev), strict CORS, CSRF double-submit / SameSite=Strict cookies on `bff-web`, WAF/rate limiting.
 2. **Authentication (Token Exchange / BFF Pattern):** Browser **never** receives raw access or refresh tokens in `localStorage`/`sessionStorage`. `bff-web` terminates OAuth2 Authorization Code + PKCE, holds refresh tokens in Redis (encrypted at rest), and mints/exchanges short-lived (`≤ 5 min`) signed JWTs scoped to the caller + downstream audience.
-3. **Service-Layer PEP Middleware:** Every Python microservice independently validates JWT signature (via cached JWKS), `iss`, `aud`, `exp`, `nbf`, and `jti` revocation check. It never trusts unsigned `X-User-Id` headers.
-4. **Fine-Grained PDP (`org-entitlement-service`):** Evaluates Role + Permission + Org Scope + Product/Entity/Desk Scope + Active Delegation + Information Barriers (explicit DENY overrides) + Sensitivity Tier.
-5. **Data-Layer Enforcement:** Collection queries inject SQL predicates returned by `POST /v1/authz/query-scope` (zero post-fetch filtering). Sensitive tables (`service_requests`, `documents`, `audit_events`) enforce PostgreSQL Row-Level Security (RLS) via session variables (`SET LOCAL app.user_id`, `app.allowed_org_ids`, `app.cleared_barriers`).
+3. **Service-Layer PEP Middleware:** Every Python microservice independently validates JWT signature (via cached JWKS), `iss`, `aud`, `exp`, `nbf`, `token_use` (`user` vs `service`), `client_id`, and `srt_tenant_id` (checking `X-Tenant-Id` against `tenant_memberships` / `srt_tenant_ids`). It never trusts unsigned `X-User-Id` headers.
+4. **Fine-Grained Standalone PDP (`org-entitlement-service`):** Evaluates Role + Permission + Org Scope + Product/Entity/Desk Scope + Active Delegation + Information Barriers (explicit DENY overrides) + Sensitivity Tier. Enforces `entitlement:org:manage` / self-inspection / `is_service_principal` directly on `/v1/users/{id}/profile` and `/v1/authz/*` (no reliance on `bff-web` edge guards).
+5. **Data-Layer Enforcement:** Collection queries inject SQL predicates returned by `POST /v1/authz/query-scope` (always including `tenant_id`). All **58 tenant-owned tables** across 9 PostgreSQL databases enforce **fail-closed `ENABLE` + `FORCE ROW LEVEL SECURITY`** keyed on transaction-local `app.current_tenant_id` via `srt_common.rls.tenant_session()`, alongside Maker-Checker `CHECK` constraints (`task_approvals`) and the `prevent_audit_mutation()` trigger on `audit_events`.
+6. **Runtime & Messaging Hardening:** Containers run non-root with `cap_drop: [ALL]`, `no-new-privileges`, `read_only: true`, and `/tmp` tmpfs. CloudEvents carry HMAC-SHA256 signatures (`srtsig`/`srtsigkid`, `EVENTS_SIGNING_REQUIRED=true`) verified fail-closed alongside AMQP header `srt_tenant_id` equality. Unauthenticated client uploads use `X-Upload-Token` via isolated `bff-public-intake` (`public_intake_net`), Nginx URI redaction, `limit_req`/`limit_conn`, and magic-byte MIME validation with fail-closed `SCAN_FAILED` quarantine.
 
 ---
 
@@ -46,24 +47,29 @@ flowchart LR
 | `catalog_admin` | Platform Catalog Admin | `GLOBAL / CORP / PLATFORM_CFG` | Author & publish dynamic forms/workflows (**no payload read** on restricted requests) |
 | `compliance_auditor` | Compliance / Audit Read-Only | `GLOBAL / CORP / COMPLIANCE` | Read-only audit trail + surveillance (`audit:read`, barrier break-glass with ticket) |
 
-### JWT Claim Contract (Canonical — Mapped From Any IdP)
+### JWT Claim Contract (Canonical — Implemented)
 ```json
 {
-  "iss": "https://auth.srt.internal",
+  "iss": "http://identity-auth-service:8101",
   "aud": "srt-platform",
-  "sub": "usr_01J9X7A2K5",
-  "sid": "sess_01J9X7B8Q1",
+  "sub": "sub_bo_ssi_checker",
+  "srt_user_id": "40000000-0000-4000-8000-000000000004",
+  "srt_tenant_id": "00000000-0000-4000-9000-000000000001",
+  "srt_tenant_ids": ["00000000-0000-4000-9000-000000000001"],
+  "token_use": "user",
+  "client_id": "bff-web",
   "jti": "tok_01J9X7C9M3",
   "iat": 1798462800,
   "exp": 1798463100,
-  "email": "j.smith@bank.example",
-  "name": "Jane Smith",
-  "employee_id": "EMP-48219",
-  "idp_groups": ["SRT_BO_SSI_VERIFIER", "REGION_EMEA"],
-  "amr": ["pwd", "mfa"],
+  "email": "elena.rostova@bank.example",
+  "name": "Elena Rostova (BO SSI VP Checker)",
+  "employee_id": "EMP-10004",
+  "idp_groups": ["SRT_BO_SSI", "SRT_CHECKER", "REGION_EMEA"],
+  "amr": ["pwd"],
   "act": { "sub": "bff-web" }
 }
 ```
+> Service-to-service `client_credentials` tokens set `"token_use": "service"` and `"idp_groups": ["SRT_INTERNAL_SERVICE"]`. Confidential client secrets are authenticated via HTTP Basic auth (including dedicated clients `bff-web`, `org-entitlement-admin`, `document-admin`, and `workflow-task-service`). Dev persona login (`ENABLE_DEV_AUTH=true`) refuses startup whenever `APP_ENV != "local"`.
 > Notice: Fine-grained team memberships, permissions, product scopes, and Information Barriers are **NOT** stuffed into JWTs (avoids stale tokens, cookie bloat across 40+ groups, and delayed revocation). They live in `org-entitlement-service` and update instantaneously via event-driven cache invalidation.
 
 ### Enterprise Swap-Out Path
@@ -132,9 +138,8 @@ Dynamic form schemas annotate sensitive fields with `access`:
 
 | Layer | TTL | Invalidation Mechanism | Behavior on Outage |
 | --- | --- | --- | --- |
-| Service local L1 (in-memory LRU) | `15–30 s` | RabbitMQ `entitlement.policy.changed.v1` / `entitlement.membership.changed.v1` / `entitlement.barrier.changed.v1` | Wait for L2 |
-| Redis L2 (shared by PDP) | `5 min` | Same RabbitMQ events delete targeted keys (`ent:u:{userId}:*`, `ent:ver`) | Fall through to Postgres |
-| Barrier revocation fast-path | Immediate | `entitlement.barrier.revoked.v1` triggers synchronous Redis delete + short `policy_version` epoch bump checked on every request | **Fail-closed (`503` / `403`)** |
+| Redis L2 (implemented in `org-entitlement-service`) | `5 min` (`300 s`) | RabbitMQ consumer `q.entitlement.invalidation.v1` bound to `entitlement.{policy,membership,barrier}.#` evicts tenant-prefixed keys (`srt:ent:{tenant_id}:u:{user_id}`) | Fall through to Postgres; PDP HTTP failure fails closed (`503`) |
+| Barrier revocation fast-path *(Phase 2)* | Immediate | `entitlement.barrier.revoked.v1` triggers synchronous Redis delete + per-tenant `policy_epoch` bump in `tenant_memberships` | **Fail-closed (`503` / `403`)** |
 
 > **Epoch Pattern:** `entitlement_db` keeps a monotonic `policy_epoch` per user (and global epoch). Redis caches include the epoch; revoking a barrier or offboarding a user increments the user's epoch immediately and publishes a fan-out event so stale L1 entries expire in `< 1 s`.
 

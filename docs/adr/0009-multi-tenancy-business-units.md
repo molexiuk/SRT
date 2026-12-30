@@ -79,9 +79,10 @@ External integrations must be stored as tenant-scoped config records (never glob
 
 ### 6. Standalone Service vs. BFF Topology
 - **Microservices (`services/*`)** remain standalone, reusable, tenant-aware domain APIs. Every service enforces auth, tenant scoping, authorization (PDP), validation, and domain events itself.
-- **BFFs (`bff/*`)** are scoped **per client UI**, not per microservice:
-  - Multiple business units sharing the **same** SRT web app use **one `bff-web`** (which stores the active `tenantId` in the Redis session and forwards `X-Tenant-Id` downstream, modularized cleanly into domain route files inside `bff/web/src/`).
-  - A business unit requiring a **separate** UI/portal deploys its own BFF (e.g. `bff-ib-portal`) against the exact same standalone microservices.
+- **BFFs (`bff/*` & companion admin slices)** are scoped **per trust boundary / UI**, not blindly duplicated per endpoint:
+  - `bff-web` serves the main SRT web app across business units (storing active `tenantId` in Redis session and forwarding `X-Tenant-Id`).
+  - `bff-public-intake` isolates unauthenticated capability-token uploads on `public_intake_net`.
+  - Standalone vertical-slice services (`org-entitlement-service`, `document-service`) bundle zero-dep companion admin BFFs (`bff-org-entitlement-admin`, `bff-document-admin`) and Shadow DOM Web Component UIs on dedicated admin networks.
 
 ## Phased Rollout Plan
 1. **[x] Phase A — Contract & Seam (non-breaking):**
@@ -98,8 +99,8 @@ External integrations must be stored as tenant-scoped config records (never glob
    - Enforced `tenant_id` scoping across all SQL queries, S2S `X-Tenant-Id` headers, and CloudEvent emitters across all 10 services, plus `tenant_memberships` enforcement in `org-entitlement-service`.
    - Prefixed Redis PDP cache keys (`srt:ent:{tenant_id}:u:{user_id}`), S3 object keys (`{tenant_id}/{document_id}/v{version}/{file_name}`), Temporal workflow IDs (`sr-{tenant_id}-{request_id}`) + auto-registered `TenantId` (`Keyword`) search attribute, and BFF SSE stream filtering.
    - Marked `"srttenantid"` required in `contracts/events/event-envelope.schema.json` and added it to `contracts/events/asyncapi.yaml`.
-   - Enabled fail-closed **PostgreSQL RLS (`ENABLE` + `FORCE ROW LEVEL SECURITY`)** via `0004_enable_rls.py` across **41 tables in 9 tenant DBs**, wired via `srt_common.rls.tenant_session()` (`after_begin` transaction-local `app.current_tenant_id` across commits) with narrow read-only `FOR SELECT` lookup policies on `client_upload_links` (`app.upload_token_hash`) and `workflow_instances` (`app.lookup_request_id`).
-   - Verified via `tests/integration/verify_rls_live.py` (10/10 DBs, 41 RLS tables, 0 drift) and `tests/integration/test_multitenancy_isolation.py`.
+   - Enabled fail-closed **PostgreSQL RLS (`ENABLE` + `FORCE ROW LEVEL SECURITY`)** via `0004_enable_rls.py` and subsequent queue/signal migrations (now **58 tables in 9 tenant DBs**, including `outbox_events`, `inbox_processed_events`, `resource_scope_projections`, and `object_cleanup_queue`), wired via `srt_common.rls.tenant_session()` (`after_begin` transaction-local `app.current_tenant_id` across commits) with narrow read-only `FOR SELECT` lookup policies on `client_upload_links` (`app.upload_token_hash`) and `workflow_instances` (`app.lookup_request_id`).
+   - Verified via `tests/integration/verify_rls_live.py` (10/10 DBs, 58 RLS tables, 0 drift) and `tests/integration/test_multitenancy_isolation.py`.
 4. **[ ] Phase D — Tenant Admin, Integrations & Strict Prod Flip (Deferred):**
    - Tenant switcher in `bff-web` + SPA header for multi-tenant users.
    - Tenant onboarding API/UI in `org-entitlement-service` (default role provisioning, `GLOBAL_TEMPLATE_TENANT_ID` inheritance/override UX, and per-tenant integration configs).

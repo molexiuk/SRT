@@ -101,7 +101,9 @@ Misrouting happens frequently in Capital Markets (e.g., an equity settlement fai
 - **Client / Request SLA Clock:** Measures end-to-end commitment from submission to resolution (never reset on cross-team reassign).
 - **Team OLA Clock:** Measures how long the *currently owning team/queue* has held the request. Resets cleanly on reassignment to track true team responsiveness and misroute cost.
 - **Business-Day Calendars:** Market-aware (US SIFMA / NYSE, UK LSE, TARGET2 EU, JP, APAC), supports cutoffs (e.g., T+1 Fedwire cutoff 18:00 ET, Euroclear bridge cutoff), and pauses during `AWAITING_CLIENT` only when configured by policy.
-- **Breach Notifications:** Automated warnings at `75%` (Amber), `90%` (Red), and `100%` (Breached → auto-escalate to team lead / desk COO).
+- **Breach Notifications:** Implemented as **Temporal durable SLA warning timers** (`workflow.patched("sla-warning-timers-v1")`) firing at `75%`, `90%`, and `100%`, emitting `workflow.sla.warning.v1` and `workflow.sla.breached.v1` into `request-service`, `notification-service`, and `audit-service`.
+- **Business-Day Calendars (Implemented):** `TARGET2`, `US_SIFMA`, and `GLOBAL` with DST-aware `tzdata` math via `GET /v1/business-calendars/{code}/add-hours`.
+- **Reassignment Reason Codes & Admin Self-Service:** Reassignment reason codes are validated against the tenant-scoped `reassignment_reason_codes` table; org units, closure rebuild, teams, queues, roles, delegations, and barrier clearances are managed via the standalone **Org & Entitlement Admin UI** (`/entitlement-admin/`, `<srt-org-entitlement-admin>`).
 
 ---
 
@@ -109,4 +111,4 @@ Misrouting happens frequently in Capital Markets (e.g., an equity settlement fai
 
 Because Middle/Back Office queues surge during market stress or T+1 settlement cutoffs:
 - **Queue Views:** `My Assigned`, `My Team Unassigned`, `My Queues All`, `Awaiting Client`, `Awaiting My Verification (Checker)`, `Pending Acceptance`, `SLA At Risk`, `Submitted By Me`, `Watched`.
-- **Bulk Actions** (async job if `> 25` items, atomic per-item validation returning partial success report): Bulk claim, bulk reassign to queue with single reason code, bulk add watcher, bulk priority change (lead only).
+- **Bulk Actions** (implemented in `bff-web` / workbench UI): Bulk claim and bulk reassign to queue with a single reason code, plus `Account` column & search filtering.

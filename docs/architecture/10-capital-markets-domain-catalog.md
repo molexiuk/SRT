@@ -2,6 +2,8 @@
 
 This catalog documents concrete initial request types representing the breadth of **Corporate & Investment Banking** and **Capital Markets** middle/back office operations. All scenarios run on the **same generic metadata engine** — zero bespoke frontend pages or per-product database tables.
 
+> **Phase 1 Seed Status:** `CM.SSI_UPDATE`, `CM.SETTLEMENT_FAIL`, and `CM.CLEARING_BREAK` are all seeded in `catalog-config-service` and verified live, integrated with `customer-service` (`account_code` / `account_lookup` / `autoFill`) and `product-service` lookups plus `rules-engine-service` AST evaluation.
+
 ---
 
 ## 1. Taxonomy Overview

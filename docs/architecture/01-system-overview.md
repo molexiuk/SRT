@@ -61,80 +61,85 @@ flowchart TB
     end
 
     subgraph EdgeTier["Edge / Ingress Tier"]
-        GW["API Gateway / Reverse Proxy<br/>TLS · Rate Limit · CORS · Request ID"]
+        GW["NGINX Gateway :8088<br/>Rate Limit · 64 KB Cap · URI Token Redaction"]
     end
 
-    subgraph BFFTier["Backend-for-Frontend Tier (Node.js / TypeScript)"]
-        BFF["bff-web (Fastify :8080)<br/>Confidential OIDC · Cookie Session · CSRF<br/>Screen Composition · Dynamic Form Bundle · SSE"]
-        REDIS[("Redis 7<br/>Sessions · PDP Cache · Rate Limits")]
+    subgraph BFFTier["BFF & Standalone Admin UI Tier (Node.js / TypeScript)"]
+        BFF["bff-web (Fastify :8080)<br/>Modular Routes · Cookie Session · CSRF<br/>Screen Composition · Tenant SSE"]
+        PUB["bff-public-intake (node:http :8090)<br/>0 deps · X-Upload-Token Only"]
+        EADMIN["org-entitlement-admin<br/>BFF :8092 + UI/WC :8082"]
+        DADMIN["document-admin<br/>BFF :8094 + UI/WC :8084"]
+        REDIS[("Redis 7<br/>Sessions · PDP L2 Cache · SSE · Rate Limits")]
         BFF <--> REDIS
     end
 
-    subgraph ServiceMesh["Internal Microservices Network (Python / FastAPI — No Direct External Exposure)"]
+    subgraph ServiceMesh["Internal Microservices (Python / FastAPI — Hardened, Non-Root, Read-Only FS)"]
         IDP["identity-auth-service :8101<br/>(Dev OIDC/JWT — Swappable)"]
-        ENT["org-entitlement-service :8102<br/>Org Tree · PDP · Barriers"]
-        CAT["catalog-config-service :8103<br/>Product Catalog · Forms · Templates"]
-        REQ["request-service :8104<br/>Cases · State · Assignment · Reassign"]
-        WKF["workflow-task-service :8105<br/>Multi-Task DAG · Four-Eyes"]
-        DOC["document-service :8106<br/>Pre-Signed URLs · AV · Verify"]
-        NOTIF["notification-service :8107<br/>In-App Feed · Email · Teams"]
-        AUDIT["audit-service :8108<br/>Immutable Hash-Chained Log"]
-        CUST["customer-service :8109<br/>Institutions · Individuals · Accounts · Index"]
+        ENT["org-entitlement-service :8102<br/>Org Tree · PDP · Tenants · Barriers"]
+        CAT["catalog-config-service :8103<br/>Forms · Templates · Routing · Calendars"]
+        REQ["request-service :8104<br/>Cases · State · Reassign · Links"]
+        WKF["workflow-task-service :8105<br/>Temporal Client/Worker · SLA Timers"]
+        DOC["document-service :8106<br/>Pre-Signed URLs · Links · Scope Proj."]
+        NOTIF["notification-service :8107<br/>In-App Feed · SSE Bridge"]
+        AUDIT["audit-service :8108<br/>Per-Tenant Hash-Chained Log"]
+        CUST["customer-service :8109<br/>Customers · Accounts · Contacts · Crosswalk"]
         PRD["product-service :8110<br/>Asset Classes · Products · Defaults"]
+        RULES["rules-engine-service :8112<br/>Stateless RE2 AST Evaluator"]
+        RELAY["outbox-relay (×7 workers)<br/>1 DB Cred Each · FORCE RLS · HMAC Sign"]
         ACL["refdata-integration-service :8111<br/>(Extension Slot — Phase 2/3 ACL)"]
     end
 
-    subgraph DataTier["Isolated Persistence & Messaging Tier"]
-        PG["PostgreSQL 16<br/>Logical DB & Role per Service"]
-        RMQ[("RabbitMQ 3.13+<br/>Quorum Queues · Topic Exchange · DLX")]
-        OBJ[("S3-Compatible Object Store<br/>MinIO (dev) / S3 / Blob (prod)")]
-        AV["Malware Scanner Port<br/>ClamAV / Enterprise AV API"]
+    subgraph DataTier["Isolated Persistence, Temporal, Messaging & Observability"]
+        PG["11× PostgreSQL 16 Containers<br/>10 Service DBs (FORCE RLS) + postgres-temporal"]
+        TEMP["Temporal Server 1.26 + UI<br/>Workflows · Signals · Timers"]
+        RMQ[("RabbitMQ 3.13+<br/>srt.events.v1 · HMAC Signed · DLX")]
+        OBJ[("S3-Compatible Object Store<br/>pgsty/silo (dev) / S3 / Blob (prod)")]
+        OTEL["OTel Collector + Jaeger<br/>(Optional --profile observability)"]
     end
 
     SPA -->|"HTTPS + HttpOnly Cookie + CSRF"| GW
+    GW -->|"/api/v1/public-upload*"| PUB
+    GW -->|"/entitlement-admin/*"| EADMIN
+    GW -->|"/document-admin/*"| DADMIN
     GW -->|"/api/v1/*"| BFF
-    BFF -.->|"OIDC Code/Token"| IDP
-    BFF -->|"Bearer OBO JWT (≤5 min)"| ENT
+    BFF -->|"Bearer OBO JWT (≤5 min) + X-Tenant-Id"| ENT
     BFF --> CAT
     BFF --> REQ
     BFF --> WKF
     BFF --> DOC
     BFF --> NOTIF
     BFF --> AUDIT
+    BFF --> CUST
+    BFF --> PRD
+    PUB -->|"public_intake_net only"| DOC
+    EADMIN -->|"entitlement_admin_net"| ENT
+    EADMIN -->|"entitlement_admin_net"| IDP
+    DADMIN -->|"document_admin_net"| DOC
+    DADMIN -->|"document_admin_net"| IDP
 
     ENT <--> REDIS
-    REQ -->|"Authz / Scope Check"| ENT
+    REQ -->|"Authz / Scope"| ENT
     WKF -->|"Authz / Check"| ENT
-    DOC -->|"Authz / Barrier Check"| ENT
-    CAT -->|"Authz Check"| ENT
-    AUDIT -->|"Authz Check"| ENT
+    DOC -->|"Authz (local scope proj.)"| ENT
+    CAT -->|"Authz + AST"| ENT
+    CAT -->|"RE2 AST"| RULES
+    WKF -.->|"Temporal Activity"| RULES
+    REQ -.->|"Validate & Route"| CAT
+    REQ -.->|"Resolve Account"| CUST
+    WKF -->|"Signals / Tasks"| TEMP
+    TEMP --- PG
+    DOC -->|"Pre-signed URLs + Cleanup"| OBJ
 
-    REQ -.->|"Validate schema ref"| CAT
-    WKF -.->|"Fetch DAG template"| CAT
-    DOC -->|"Pre-signed URLs"| OBJ
-    DOC -.->|"Scan trigger"| AV
-
-    IDP --- PG
-    ENT --- PG
-    CAT --- PG
-    REQ --- PG
-    WKF --- PG
-    DOC --- PG
-    NOTIF --- PG
-    AUDIT --- PG
-
-    REQ -->|"Outbox → Publish"| RMQ
-    WKF -->|"Outbox → Publish"| RMQ
-    DOC -->|"Outbox → Publish"| RMQ
-    CAT -->|"Outbox → Publish"| RMQ
-    ENT -->|"Outbox → Publish"| RMQ
-
-    RMQ -->|"Consume"| WKF
+    RELAY -->|"Publish signed srt.events.v1"| RMQ
+    PG --- RELAY
+    RMQ -->|"Consume (sig + tenant check)"| WKF
     RMQ -->|"Consume"| NOTIF
+    RMQ -->|"Consume (scope proj.)"| DOC
     RMQ -->|"Consume"| AUDIT
     RMQ -->|"Consume"| REQ
-    RMQ -->|"Consume"| ENT
-    RMQ -.->|"Future"| ACL
+    RMQ -->|"Consume (cache inv.)"| ENT
+    NOTIF -->|"Redis Pub/Sub SSE"| REDIS
+    OTEL -.->|"W3C traceparent / Prom"| BFF
 ```
 
 ---
@@ -196,6 +201,7 @@ sequenceDiagram
 
 - **Latency targets (p95, internal):** PDP check (cached) `< 5 ms`; PDP check (cache miss) `< 25 ms`; Queue list endpoint (BFF composed, 50 rows) `< 250 ms`; Dynamic form bundle `< 150 ms`; Request submission write `< 300 ms`; Async event fan-out to task creation `< 2 s`.
 - **Idempotency:** All mutating `POST` commands require `Idempotency-Key` (stored 24h in owning service DB or Redis); `PATCH`/`PUT` require optimistic concurrency via `ETag` / `If-Match` (`row_version`).
-- **Observability:** Structured JSON logs, W3C `traceparent` + `X-Correlation-Id` propagated from SPA → BFF → HTTP calls → CloudEvents → consumer logs; OpenTelemetry metrics & traces exported to collector.
+- **Multi-Tenancy & Phase 1 Security Baseline:** All services, SQL queries, caches, S3 prefixes, Temporal workflow IDs, and HMAC-signed CloudEvents enforce `tenant_id` / `srttenantid` backed by fail-closed PostgreSQL `FORCE RLS` (see [ADR-0009](../adr/0009-multi-tenancy-business-units.md)). Full MNPI / Chinese Wall clearance management remains deferred behind `ENABLE_INFORMATION_BARRIERS=false`.
+- **Observability:** Structured JSON logs (with header/token redaction), W3C `traceparent` + `X-Correlation-Id` propagated across SPA → Gateway → BFF → FastAPI → Outbox → RabbitMQ → Consumers, Prometheus `/metrics`, and opt-in OTLP/HTTP JSON export to `otel-collector` → Jaeger (`--profile observability`).
 - **Accessibility & UX:** Keyboard-first dense ops grid, WCAG 2.1 AA contrast and focus navigation, saved queue filters, bulk reassignment with preview.
 - **Data Protection:** TLS 1.3 externally, mTLS internally (service mesh in prod), AES-256 encryption at rest (Postgres + Object Store + backups), PII/MNPI field tagging in schemas for masked logs and granular access control.

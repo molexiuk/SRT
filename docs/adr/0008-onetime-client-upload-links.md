@@ -24,3 +24,7 @@ Support **two active document intake paths in Phase 1** (plus a documented futur
 ## Consequences
 - **Positive:** Fast client turnaround for SSI/KYC/allocation docs; works cleanly alongside MO manual uploads and future email-to-case.
 - **Negative / Mitigations:** Bearer-link risk if forwarded accidentally. Mitigated with short TTL (default 72h, configurable down to 1h), single-use consumption (`max_files = 1` default or exact requested doc count), optional client email domain/code confirmation note, rate limiting, full audit logging (IP + user agent hash + timestamp), and mandatory human `DOC_VERIFICATION` before acceptance.
+
+## Implementation Update (2026-12-29)
+- Public uploads are now isolated inside **`bff-public-intake`** (`:8090`, zero-runtime-dep `node:http`) on `public_intake_net` reaching `document-service` only, passing tokens via the **`X-Upload-Token` header** (redacted in Nginx logs via `$srt_redacted_uri` and in OTel Collector `transform/redact`).
+- Nginx enforces `limit_req` (`10r/s`, burst `20`), `limit_conn` (`10`), and a `64k` body cap. `document-service` uses `{tenant_id}/{document_id}/v{version}/{file_name}` S3 keys (`pgsty/silo`), magic-byte MIME validation, fail-closed `SCAN_FAILED` quarantine, `resource_scope_projections` (zero sync HTTP to `request-service`), and a durable `object_cleanup_queue` deletion sweeper.

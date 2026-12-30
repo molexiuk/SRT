@@ -20,3 +20,7 @@ Establish `org-entitlement-service` as the **Policy Decision Point (PDP)** and i
 ## Consequences
 - **Positive:** Consistent auditable authorization across every endpoint; zero privilege-escalation paths if BFF is bypassed internally.
 - **Negative / Mitigations:** PDP is on the critical path. Mitigated with HA replicas, multi-tier caching (tiny 30s local L1 + 5m Redis L2 with event invalidation on policy/membership changes), batch-check endpoints, and circuit-broken fail-closed alerts.
+
+## Implementation Update (2026-12-29)
+- `org-entitlement-service` now enforces standalone caller guards (`entitlement:org:manage`, self-inspection, or `is_service_principal`) directly on `/v1/users/{id}/profile` and `/v1/authz/*` instead of relying on `bff-web`.
+- Redis L2 caching (`srt:ent:{tenant_id}:u:{user_id}`, `300 s` TTL) is live with RabbitMQ invalidation (`q.entitlement.invalidation.v1`). Administration is packaged as a standalone vertical slice (`services/org-entitlement-service/{bff,frontend,docker-compose.yml}`).

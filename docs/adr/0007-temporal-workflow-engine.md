@@ -22,3 +22,7 @@ Adopt **Temporal** from the start as the durable workflow orchestration engine b
 ## Consequences
 - **Positive:** Dramatically lower risk for long-running CIB ops flows, built-in Temporal Web UI for ops diagnostics, clean path to external system saga compensations (ALERT/DTCC/CCP).
 - **Negative / Mitigations:** Additional infrastructure component (Temporal Server + visibility DB). Mitigated locally via containerized `auto-setup` image and in prod via managed/HA Temporal deployment. Workflow code must stay deterministic (all I/O in activities; versioning via Temporal patching/workflow type versions).
+
+## Implementation Update (2026-12-29)
+- Temporal uses its own dedicated `postgres-temporal` container (`SKIP_DB_CREATE: "true"`), auto-registers keyword search attribute `TenantId`, and keys new runs as `sr-{tenant_id}-{request_id}`.
+- `ServiceRequestWorkflow` uses three `workflow.patched()` guards: `rules-engine-activity-v1` (calls stateless `rules-engine-service`), `sla-warning-timers-v1` (durable `75%`/`90%`/`100%` alerts + `update_sla` signal), and `strict-four-eyes-v1` (strict action/task-type checks, `SKIPPED` guards, downstream reset on `doc_rejected`).

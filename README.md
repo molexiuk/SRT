@@ -1,15 +1,16 @@
-# Enterprise Service Request Tool (SRT) — Architecture Blueprint
+# Enterprise Service Request Tool (SRT) — Architecture Blueprint & Implementation Reference
 
-> **Status:** Blueprint / Pre-Implementation Specification  
+> **Status:** Phase 1 Hardened & Live (Docker Compose) — Phase 2 Enterprise Scale-Out Next  
 > **Domain:** Corporate & Investment Banking (CIB) & Capital Markets — Middle & Back Office Operations  
-> **Scale Target:** 5,000–6,000 named users (~1,200–1,800 peak concurrent), multi-region, multi-entity  
-> **Stack:** React + TypeScript + Vite SPA · TypeScript/Node.js BFF (Fastify) · Python (FastAPI) Microservices · PostgreSQL (DB-per-service) · RabbitMQ (Transactional Outbox) · Redis · S3-compatible Object Storage · Containerized (Docker → Kubernetes/OpenShift)
+> **Scale Target:** 5,000–6,000 named users (~1,200–1,800 peak concurrent), multi-region, multi-entity, multi-tenant (`ADR-0009`)  
+> **Stack:** React + TypeScript + Vite SPAs & Shadow DOM Web Components · Multi-BFF Tier (Fastify `bff-web` + zero-dep `node:http` `bff-public-intake`, `bff-org-entitlement-admin`, `bff-document-admin`) · 11 Python/FastAPI Microservices + `outbox-relay` Workers · 11 Dedicated PostgreSQL 16 Instances (Alembic + Fail-Closed `FORCE RLS`) · RabbitMQ 3.13 (HMAC-Signed CloudEvents + Outbox/Inbox) · Redis 7 · Temporal 1.26 · S3-Compatible Object Store (`pgsty/silo`) · Opt-in OpenTelemetry + Jaeger
 
 ---
 
 ## Quick Navigation
 
 ### Architecture Documents (`docs/architecture/`)
+0. [00 — Visual Architecture Guide (High-Level & Detailed Diagrams)](docs/architecture/00-architecture-visuals.md)
 1. [01 — System Overview & Architecture Principles](docs/architecture/01-system-overview.md)
 2. [02 — Microservice Boundaries & Swap-Out Contracts](docs/architecture/02-service-boundaries.md)
 3. [03 — Security, Identity, Entitlements & Information Barriers](docs/architecture/03-security-entitlements.md)
@@ -30,6 +31,10 @@
 - [ADR-0006: Org-Scoped Visibility and Phased Information Barriers (Chinese Walls)](docs/adr/0006-information-barriers-and-org-scoped-visibility.md)
 - [ADR-0007: Temporal as the Workflow Orchestration Engine](docs/adr/0007-temporal-workflow-engine.md)
 - [ADR-0008: Secure One-Time Client Upload Links](docs/adr/0008-onetime-client-upload-links.md)
+- [ADR-0009: Multi-Tenancy (Business Units) and Standalone Service Contracts](docs/adr/0009-multi-tenancy-business-units.md)
+
+### Handoff & Execution Plan
+- [plan.md](plan.md) — Current implementation status, verification checklist, Phase 1 hardening log, and Phase 2+ roadmap
 
 ### Machine-Readable Contracts (`contracts/`)
 
@@ -47,6 +52,9 @@
 | [audit-service.yaml](contracts/openapi/audit-service.yaml) | `audit-service` | `8108` | Append-only hash-chained compliance audit trail & export |
 | [customer-service.yaml](contracts/openapi/customer-service.yaml) | `customer-service` | `8109` | Customer index (institutions, individuals, accounts, contacts & master-system crosswalk) |
 | [product-service.yaml](contracts/openapi/product-service.yaml) | `product-service` | `8110` | Asset classes, products, settlement/CCP defaults & lookups |
+| [rules-engine-service.yaml](contracts/openapi/rules-engine-service.yaml) | `rules-engine-service` | `8112` | Stateless declarative JSON AST evaluation & RE2-safe form validation |
+
+> Additional internal/companion runtimes without separate OpenAPI files: `bff-public-intake` (`:8090`), `bff-org-entitlement-admin` (`:8092`) + `org-entitlement-admin-ui` (`:8082`), `bff-document-admin` (`:8094`) + `document-admin-ui` (`:8084`), 7 standalone `outbox-relay` workers, and optional `otel-collector` + `jaeger`.
 
 #### Async Events (`contracts/events/`)
 - [asyncapi.yaml](contracts/events/asyncapi.yaml) — AsyncAPI 3.0 specification for RabbitMQ topic exchanges, queues, DLQs, and domain event payloads.
@@ -67,27 +75,39 @@
 
 ## Core Architectural Guarantees
 
-1. **Zero-Trust API-First Layering:** No service trusts the edge or BFF blindly. Every downstream microservice validates the caller JWT, extracts actor/delegation context, and enforces fine-grained RBAC + ABAC + org-scope + Information Barrier policies via `org-entitlement-service`.
-2. **Swappable Microservices:** Every service owns its database, exposes a versioned OpenAPI 3.1 contract, communicates asynchronously via CloudEvents over RabbitMQ using port/adapter abstractions, and can be rewritten or swapped (e.g., dev OIDC → Entra ID, internal DAG engine → Temporal, RabbitMQ → Kafka/Redpanda) without rippling changes across siblings.
-3. **Metadata-Driven Scalability Across Teams & Products:** Onboarding a new Capital Markets desk or IB product requires authoring versioned JSON form/workflow/routing configs through `catalog-config-service` — zero frontend deployments and zero request-table schema migrations.
-4. **Immutable In-Flight Semantics:** Requests pin the exact `form_schema_version_id` and `workflow_template_version_id` active at submission time so regulatory audits and active cases remain consistent when templates evolve.
-5. **Regulated Auditability & Controls:** Maker-checker (four-eyes) enforcement at API and DB layers, append-only hash-chained audit logs, malware-scanned client documents with verification gates and 7-year retention holds (SEC 17a-4 / MiFID II readiness), and Chinese Wall / MNPI barrier enforcement.
+1. **Zero-Trust API-First Layering:** No service trusts the edge or BFF blindly. Every downstream microservice validates caller JWT claims (`srt_tenant_id`, `token_use`, `client_id`), enforces standalone RBAC/ABAC/org-scope via `org-entitlement-service` (with Redis L2 caching and event-driven invalidation), and scopes every query and event to `tenant_id`.
+2. **Fail-Closed Multi-Tenant Database Isolation:** 11 dedicated PostgreSQL 16 containers (10 service DBs + Temporal) managed by Alembic migrations, composite tenant keys/FKs, and `ENABLE` + `FORCE ROW LEVEL SECURITY` across **58 tables** in 9 tenant DBs via `srt_common.rls.tenant_session()`.
+3. **Signed Async Messaging & Isolated Workers:** Standalone per-service `outbox-relay` workers hold single-DB credentials, poll UUID-only `outbox_tenant_signals`, assert `row.tenant_id == envelope.srttenantid`, and publish HMAC-SHA256-signed CloudEvents (`srtsig`/`srtsigkid`) over `srt.events.v1`.
+4. **Swappable Microservices & Vertical-Slice Companions:** Every service owns its database and exposes versioned contracts; `org-entitlement-service` and `document-service` also ship standalone `bff/`, `frontend/` (SPA + Shadow DOM Web Component), and `docker-compose.yml` stacks. Unauthenticated external uploads are isolated inside `bff-public-intake` on `public_intake_net`.
+5. **Metadata-Driven Scalability & Regulated Auditability:** Onboarding a Capital Markets desk requires versioned JSON form/workflow/routing configs evaluated by `rules-engine-service` (RE2-safe AST). Maker-checker SoD is enforced in both PDP and PostgreSQL `CHECK` constraints, `audit_db` maintains per-tenant append-only SHA-256 hash chains with mutation-blocking triggers, and `document-service` enforces quarantine-first magic-byte/AV scanning with durable `object_cleanup_queue` deletion retries.
 
 ---
 
-## Running the Phase 1 Vertical Slice (Docker Compose)
+## Running the Platform (Docker Compose)
 
 ```powershell
+# Full stack
 docker compose -f infra/docker-compose.yml up --build
+
+# With optional OpenTelemetry Collector + Jaeger tracing
+docker compose -f infra/docker-compose.yml --profile observability up -d
+
+# Standalone vertical-slice admin consoles
+docker compose -f services/org-entitlement-service/docker-compose.yml up -d --build
+docker compose -f services/document-service/docker-compose.yml up -d --build
 ```
 
-| UI / Endpoint | URL | Credentials (Local Dev Only) |
+| UI / Endpoint | URL | Credentials / Notes (Local Dev Only) |
 | --- | --- | --- |
-| SRT Web Application (Edge Gateway → `web-spa` + `bff-web`) | http://localhost:8088 | Pick any pre-seeded persona on login screen |
-| Client One-Time Upload Link (public, no login) | `http://localhost:8088/upload/<token>` | Generated from inside any case |
+| SRT Web Application (`gateway` → `web-spa` + `bff-web`) | http://localhost:8088 | Pick any pre-seeded persona on login screen |
+| Client One-Time Upload Link (`gateway` → `bff-public-intake`) | `http://localhost:8088/upload/<token>` | Public, no login; `X-Upload-Token` header & rate limited |
+| Org & Entitlement Admin UI (`bff-org-entitlement-admin`) | http://localhost:8088/entitlement-admin/ | Standalone port: http://127.0.0.1:8092 |
+| Document Governance Admin UI (`bff-document-admin`) | http://localhost:8088/document-admin/ | Standalone port: http://127.0.0.1:8094 |
 | Temporal Web UI | http://localhost:8233 | None (local dev) |
-| RabbitMQ Management UI | http://localhost:15672 | `srt` / `dev_rmq_password` |
-| MinIO Console | http://localhost:9001 | `minioadmin` / `minioadmin_dev_secret` |
+| RabbitMQ Management UI | http://127.0.0.1:15672 | `srt` / `dev_rmq_password` |
+| Object Store Console (`pgsty/silo`, MinIO fork) | http://127.0.0.1:9001 | `minioadmin` / `minioadmin_dev_secret` (S3 API `:9000`) |
+| Jaeger UI *(with `--profile observability`)* | http://127.0.0.1:16686 | Collector OTLP `:4317`/`:4318`, Prom `:8889` |
+| PostgreSQL 16 (11 dedicated containers) | `127.0.0.1:5433`–`5443` | One container per service DB + `postgres-temporal` (`5443`) |
 
 ### Key Walkthroughs
 - **SSI Update (`CM.SSI_UPDATE`):** Sign in as *Alex Mercer (FO Rates Trader)* → submit an SSI Update (try toggling **DTCC** and **Beneficiary Changed** to see dynamic fields, warning banners, and required docs) → switch to *Tom Hayes (BO SSI Maker)* → generate a **one-time client upload link**, open it in an incognito tab to upload a PDF, or use **MO Upload** → verify the document (signals Temporal) → complete maker tasks → switch to *Elena Rostova (BO SSI VP Checker)* to approve the **Four-Eyes Approval** (try approving as Maker to confirm SoD denial!).

@@ -1,44 +1,37 @@
 # 08 — BFF & React Frontend Architecture
 
-## 1. Why a Backend-for-Frontend (`bff-web`)?
+## 1. Multi-BFF Topology (Isolated by Trust Boundary & UI)
 
-`web-spa` (React + TypeScript + Vite) **never** calls domain microservices directly. `bff-web` (Node.js / TypeScript / Fastify) acts as the dedicated edge backend for the web experience:
+Frontend SPAs **never** call domain microservices directly. SRT currently operates **four focused BFFs** separated by trust boundary and network:
 
+| BFF | Runtime & Port | Network(s) | Downstream Access | Key Responsibilities |
+| --- | --- | --- | --- | --- |
+| `bff-web` | Fastify / TypeScript (`:8080`) | `edge_net`, `internal_net` | All 10 employee domain APIs + Redis | Modularized composition root (`config.ts`, `lib/{redis,http,session,telemetry}.ts`, 11 domain route plugins under `src/routes/`), `srt_session` HttpOnly cookie, CSRF, `X-Tenant-Id` forwarding, tenant-filtered SSE (`srt:sse:events`), redacted Pino logger, Redis fixed-window auth rate limiting |
+| `bff-public-intake` | Zero-dep `node:http` (`:8090`) | `edge_net`, `public_intake_net` | `document-service` `/v1/public-upload*` **only** | Unauthenticated one-time client upload proxy using `X-Upload-Token` header; 64 KB body limit; zero cookies, Redis, or employee service access |
+| `bff-org-entitlement-admin` | Zero-dep `node:http` (`:8092`) | `edge_net`, `entitlement_admin_net` | `identity-auth-service` + `org-entitlement-service` **only** | Standalone companion BFF (`services/org-entitlement-service/bff`); `srt_ent_admin_session` cookie + CSRF + confidential client refresh/revoke; bounded in-memory sessions (swap to Redis for multi-replica prod) |
+| `bff-document-admin` | Zero-dep `node:http` (`:8094`) | `edge_net`, `document_admin_net` | `identity-auth-service` + `document-service` **only** | Standalone companion BFF (`services/document-service/bff`); `srt_doc_admin_session` cookie + CSRF + confidential client refresh/revoke; keeps public uploads strictly in `bff-public-intake` |
+
+All three `node:http` BFFs have **zero third-party runtime npm dependencies** and refuse startup if `ENABLE_DEV_AUTH=true` outside `APP_ENV=local` (same guard in `bff-web`).
+
+### Key `bff-web` Responsibilities
 | Responsibility | Implementation in `bff-web` |
 | --- | --- |
-| **Confidential OIDC Auth** | Handles Authorization Code + PKCE server-side; stores refresh tokens encrypted in Redis; sends opaque `HttpOnly; Secure; SameSite=Strict` session cookie to browser. Zero JWTs in `localStorage`. |
-| **CSRF Protection** | Synchronizer token header (`X-CSRF-Token`) validated on every `POST`/`PUT`/`PATCH`/`DELETE` alongside `SameSite=Strict` and `Origin` checks. |
-| **Token Exchange (OBO)** | Mints/fetches short-lived (`≤ 5 min`) downstream RS256 Bearer JWTs scoped per user session before calling microservices. |
-| **Screen Composition / Aggregation** | Parallelizes downstream fan-out (e.g., `GET /api/v1/requests/{id}/workspace` fetches Request + pinned Form Schema + Workflow Tasks + Documents + Entitlement Action Flags + User Display Names in one browser round-trip!). |
-| **Dynamic Form Bundle Caching** | Caches immutable published form schemas by `(schema_version_id)` with HTTP `ETag` / `Cache-Control: immutable` for instant form switching across teams. |
-| **Entitlement-Driven UX Hints** | Computes `allowedActions` (`canReassignCrossTeam`, `canApprove`, `canVerifyDocs`, `canViewInternalNotes`) from PDP so buttons/tabs reflect real privileges (never replacing server-side checks!). |
-| **Real-Time Live Updates (SSE)** | Exposes `GET /api/v1/stream` (Server-Sent Events) backed by Redis Pub/Sub fed from RabbitMQ consumer bridge — pushes live queue additions, task completions, reassignment alerts, AV scan completion, and notification badge counts. |
-| **Error Normalization** | Passes through clean RFC 9457 `application/problem+json` with `correlationId` for one-click user bug reporting (zero stack traces leaked). |
-
-> Future channels (e.g., external institutional client portal, mobile approvals app, partner REST API) add sibling BFFs (`bff-client-portal`, `bff-partner`) with independent auth and exposure boundaries.
+| **Confidential OIDC Auth** | Opaque `HttpOnly; SameSite=Strict` cookie (`srt_session`); tokens held in Redis (never `localStorage`) with automatic JWT refresh |
+| **CSRF & Redaction** | `X-CSRF-Token` validated on every mutation; logger redacts `authorization`, `cookie`, `x-csrf-token`, `x-upload-token`, `set-cookie` |
+| **Screen Composition** | Parallel downstream fan-out (`/requests/:id/workspace`, `/catalog/request-types/:code/intake-bundle`) |
+| **Tenant-Scoped SSE** | `GET /api/v1/stream` backed by Redis Pub/Sub (`srt:sse:events`), filtered strictly to the session's active `tenantId` |
+| **Telemetry & Errors** | `installBffTelemetry(app)` propagates W3C `traceparent` + exposes `/metrics`; returns RFC 9457 `application/problem+json` |
 
 ---
 
-## 2. Frontend Architecture (`web-spa` — React + TypeScript + Vite)
+## 2. Frontend Applications & Embeddable Web Components
 
-### Recommended Module Layout (for Phase 2 build)
-```text
-frontend/web/src/
-├── app/                   # Router, auth bootstrap, query client, SSE listener, error boundary
-├── features/
-│   ├── workbenches/       # Queue Workbench (dense TanStack Table), My Tasks, Pending Acceptance, SLA At Risk
-│   ├── intake/            # Guided Product/Request Type Picker + Dynamic Submission Wizard
-│   ├── request-detail/    # Case Header, SLA/OLA clocks, Dynamic Form View/Edit, Task DAG panel, Doc panel, Activity/Timeline, Reassign Drawer
-│   ├── documents/         # Direct-to-S3 pre-signed uploader, AV scan status pills, side-by-side Verification Checklist viewer
-│   ├── approvals/         # Dedicated Four-Eyes / Checker Queue with diff view (Maker vs. Request)
-│   ├── admin-catalog/     # Low-code Form Builder, Rule Builder, Workflow DAG Editor, Routing Matrix, Publish workflow
-│   ├── admin-org/         # Org tree, Teams, Queues, Role assignments, Delegations, Barrier Admin
-│   └── audit/             # Compliance surveillance search & export
-├── components/
-│   ├── dynamic-form/      # Core schema-driven renderer (registry of typed field widgets + safe AST rule evaluator)
-│   └── ui/                # Accessible design system primitives (keyboard-first ops UX, light/dark tokens)
-└── api/                   # Auto-generated typed client from contracts/openapi/bff-web-api.yaml
-```
+1. **`frontend/web` (`web-spa`, `:8081` → `/`):** Main React 18 + TypeScript + Vite SPA covering queue workbench (search, `Account` column, bulk claim/reassign), dynamic intake wizard, case detail workspace (`PATCH` + `If-Match` 412 conflict modal, ad-hoc tasks, doc download/legal hold/link revoke), tasks/four-eyes queue, notifications modal, Catalog/Form/Workflow/Routing Admin UI, Compliance Audit view (+ integrity verify), and public `/upload/:token` client upload page (`ClientUploadPage.tsx`).
+2. **`services/org-entitlement-service/frontend` (`org-entitlement-admin-ui`, `:8082` → `/entitlement-admin/` & host `127.0.0.1:8092`):** Standalone admin SPA **and** embeddable Shadow DOM Web Component (`<srt-org-entitlement-admin>`, built via `npm run build:wc`).
+3. **`services/document-service/frontend` (`document-admin-ui`, `:8084` → `/document-admin/` & host `127.0.0.1:8094`):** Standalone governance SPA **and** embeddable Shadow DOM Web Component (`<srt-document-admin>`, built via `npm run build:wc`).
+
+### Shared AST Rule Test Vectors
+`tests/golden/ast-vectors.json` runs against **both** the TypeScript evaluator (`astEval.ts` via `node tests/test_ast_ts.mjs`) and Python (`rules-engine-service` / `srt_common/ast_eval.py`) in CI so client preview and server validation cannot diverge.
 
 ### Core UI Principles for 5,000–6,000 Middle/Back Office Users
 - **High-Density Operational Ergonomics:** Financial ops analysts live in queues all day. Support resizable/pinned columns, saved personal/team views, instant keyboard shortcuts (`j`/`k` navigate, `c` claim, `r` reassign, `/` quick search), column sorting/filtering synced to URL query params.

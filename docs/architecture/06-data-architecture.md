@@ -1,21 +1,25 @@
 # 06 — Data Architecture & Persistence Strategy
 
-## 1. Isolated Database-per-Service Topology
+## 1. Isolated Database-per-Service Topology (11 Dedicated PostgreSQL 16 Containers)
 
-All persistence runs on **PostgreSQL 16**. Each microservice connects with its **own restricted role** to its **own isolated database** (zero cross-DB grants, zero foreign keys across service boundaries, zero shared schemas).
+All persistence runs on **PostgreSQL 16**, with **one dedicated container, volume, and restricted role per database** locally (`127.0.0.1:5433`–`5443`; zero cross-DB grants, zero foreign keys across service boundaries, zero shared schemas). Schema changes run exclusively via **Alembic migrations** (`alembic==1.14.1`, `AUTO_RUN_MIGRATIONS` toggle for initContainer/Job deploys).
 
-| Database | Owner Service | DB Role | Est. Year-1 Size | Est. Year-7 Size (incl. archive) | Partition Strategy |
+| Database (Host Port) | Owner Service | DB Role | Current Alembic Head | RLS Tables | Partition / Notes |
 | --- | --- | --- | --- | --- | --- |
-| `identity_db` | `identity-auth-service` | `svc_identity` | `< 100 MB` | `< 500 MB` | None (dev IdP only) |
-| `entitlement_db` | `org-entitlement-service` | `svc_entitlement` | `~500 MB` | `~2 GB` | None (6k users, ~1k queues) |
-| `catalog_db` | `catalog-config-service` | `svc_catalog` | `~200 MB` | `~1 GB` | None (immutable versions) |
-| `request_db` | `request-service` | `svc_request` | `15–40 GB` | `100–250 GB` | Range by `created_at` (quarterly) once >10M rows |
-| `workflow_db` | `workflow-task-service` | `svc_workflow` | `20–50 GB` | `140–350 GB` | Range by `created_at` (quarterly) |
-| `document_db` | `document-service` | `svc_document` | `5–15 GB` (metadata; blobs in S3!) | `40–100 GB` | Metadata only; blobs in S3/MinIO (10–60 TB/yr) |
-| `notification_db` | `notification-service` | `svc_notification` | `10–25 GB` | Rolling 180-day TTL | Monthly range, drop expired partitions |
-| `audit_db` | `audit-service` | `svc_audit` (append-only) | `40–100 GB` | `300–700 GB` hot/cold | Monthly range + cold WORM S3 Parquet archival |
+| `identity_db` (`5433`) | `identity-auth-service` | `svc_identity` | `0003_oauth_persistence` | 0 *(platform IdP; `dev_personas` non-RLS)* | OAuth clients, refresh tokens, keys, dev personas |
+| `entitlement_db` (`5434`) | `org-entitlement-service` | `svc_entitlement` | `0007_composite_tenant_fks` | 13 | `tenants` platform registry + `tenant_memberships`, org closure, queues, roles, delegations |
+| `catalog_db` (`5435`) | `catalog-config-service` | `svc_catalog` | `0005_queue_rls_and_signals` | 8 | Request types, immutable versions, routing, SLA, `business_calendars` & holidays |
+| `request_db` (`5436`) | `request-service` | `svc_request` | `0005_queue_rls_and_signals` | 8 | Promoted columns (incl. `account_code`) + `payload_jsonb`, `reassignment_reason_codes` |
+| `workflow_db` (`5437`) | `workflow-task-service` | `svc_workflow` | `0006_queue_rls_and_signals` | 7 | Temporal read projection + `task_approvals` DB SoD `CHECK` constraints |
+| `document_db` (`5438`) | `document-service` | `svc_document` | `0008_object_cleanup_queue` | 8 | Metadata, `resource_scope_projections`, `object_cleanup_queue`, `document_types`, `allowed_file_formats`, `client_upload_links` |
+| `notification_db` (`5439`) | `notification-service` | `svc_notification` | `0006_queue_rls_and_signals` | 2 | Rolling 180-day TTL target |
+| `audit_db` (`5440`) | `audit-service` | `svc_audit` (append-only) | `0005_queue_rls_and_signals` | 2 | Per-tenant SHA-256 hash chain + `prevent_audit_mutation()` trigger |
+| `customer_db` (`5441`) | `customer-service` | `svc_customer` | `0006_composite_tenant_fks` | 6 | Institutions, individuals, `customer_accounts`, contacts, external crosswalk |
+| `product_db` (`5442`) | `product-service` | `svc_product` | `0005_queue_rls_and_signals` | 4 | `asset_classes`, `products`, settlement/CCP defaults |
+| `temporal` / `temporal_visibility` (`5443`) | Temporal Server | `svc_temporal` | Managed by `temporalio/auto-setup` | — | Dedicated `postgres-temporal` container |
 
-> Reference DDL for every database: [schema-overview.sql](../../contracts/db/schema-overview.sql).
+> *Total: **58 RLS-protected tables** across 9 tenant DBs verified by [verify_rls_live.py](../../tests/integration/verify_rls_live.py) (note: `outbox_tenant_signals` and `object_cleanup_signals` are intentionally non-RLS UUID-only wakeup tables; `outbox_events` and `inbox_processed_events` are strictly `FORCE RLS`).*
+> Reference baseline DDL: [schema-overview.sql](../../contracts/db/schema-overview.sql) (live source of truth is each service's `db/migrations/versions/`).
 
 ---
 
@@ -84,7 +88,7 @@ Storing *only* JSONB breaks queue filtering and sorting performance at millions 
 
 - **Promoted Typed Columns** (indexed with B-tree composites) on `service_requests`:
   - Operational: `request_number`, `request_type_code`, `asset_class_code`, `status`, `priority`, `owner_org_id`, `owner_team_id`, `owner_queue_id`, `assignee_user_id`, `requester_user_id`, `sla_due_at`, `ola_due_at`, `reassignment_count`, `escalated`, `barrier_tags` (`TEXT[]` + GIN), `sensitivity_tier`
-  - Financial-services searchable: `legal_entity_id`, `region_code`, `counterparty_id`, `trade_id`, `isin`, `cusip`, `settlement_date`, `value_date`, `currency`, `notional_amount` (`NUMERIC(24,6)` — never float!), `settlement_venue`, `ccp_venue`
+  - Financial-services searchable: `legal_entity_id`, `region_code`, `counterparty_id`, `account_code`, `trade_id`, `isin`, `cusip`, `settlement_date`, `value_date`, `currency`, `notional_amount` (`NUMERIC(24,6)` — never float!), `settlement_venue`, `ccp_venue`
 - **Dynamic Payload (`payload_jsonb`)**: Stores all product-specific fields validated against `form_schema_version_id`, indexed selectively with GIN `jsonb_path_ops` for ad-hoc deep search.
 - **Form Pinning**: `form_schema_version_id` and `workflow_template_version_id` are non-null immutable UUIDs referencing `catalog_db` (logical cross-service ref, not SQL FK).
 
@@ -100,10 +104,10 @@ Storing *only* JSONB breaks queue filtering and sorting performance at millions 
 - **Optimistic Locking:** Every mutable aggregate (`service_requests`, `task_instances`, `form_schema_versions`, `documents`) carries `row_version INT NOT NULL DEFAULT 1`. Updates assert `WHERE id = $1 AND row_version = $2`, returning `409 Conflict` / `412 Precondition Failed` on stale `If-Match` ETag.
 - **Idempotency Keys:** Each mutating service maintains `idempotency_keys(key, actor_id, request_hash, response_status, response_body, expires_at)` (24h retention) so retries from flaky networks or browser double-clicks never create duplicate requests or double-reassign.
 - **Soft-Delete / Zero Hard-Delete on Regulated Entities:** Requests, tasks, documents, assignments, approvals, and audit records are **never** hard-deleted in normal operation. Drafts may be cancelled/purged only before submission if policy allows.
-- **PostgreSQL Row-Level Security (RLS):** Enabled on `service_requests`, `request_comments`, `documents`, and `task_instances` as a second defense line behind PDP-generated SQL predicates (`SET LOCAL app.cleared_barriers = '...'`, `app.allowed_queue_ids = '...'`, `app.is_compliance_override = 'false'`).
-- **Tamper-Evident Audit Chain (`audit_db`):**
-  - Application role `svc_audit` has **only** `SELECT` and `INSERT` privileges (`REVOKE UPDATE, DELETE, TRUNCATE`).
-  - Each row stores `prev_entry_hash` and `entry_hash = sha256(prev_entry_hash || canonical_json(entry))` per monthly partition stream, allowing periodic cryptographic verification jobs and WORM export to S3 Object Lock.
+- **Fail-Closed PostgreSQL Row-Level Security (RLS) (Implemented):** All **58 tenant-owned tables** across the 9 tenant databases enable **`ENABLE` + `FORCE ROW LEVEL SECURITY`** with `USING` and `WITH CHECK` bound to transaction-local `app.current_tenant_id` (applied automatically via `srt_common.rls.tenant_session()`, persisting across `commit()` via an `after_begin` hook). Unset GUC returns 0 rows and rejects `INSERT`. Two narrow `FOR SELECT`-only lookup policies allow pre-tenant resolution without mutating rows: `wf_request_tenant_lookup` (`app.lookup_request_id` on `workflow_instances`) and `upload_link_token_lookup` (`app.upload_token_hash` on `client_upload_links`).
+- **Per-Tenant Tamper-Evident Audit Chain (`audit_db`):**
+  - `UPDATE`, `DELETE`, and `TRUNCATE` are revoked from `PUBLIC` **and** blocked by the `prevent_audit_mutation()` database trigger (even for `svc_audit`).
+  - Hash chains are scoped by **`(tenant_id, partition_month, sequence_no)`** with `entry_hash = sha256(prev_entry_hash || canonical_json(entry))`, so each business unit verifies and exports its chain independently.
 
 ---
 

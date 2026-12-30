@@ -24,11 +24,12 @@ FormDefinition (versioned, immutable when PUBLISHED)
 └── submissionSummary: key-value badges shown in list grids & header cards
 ```
 
-### Safe Expression Evaluation (No Code Injection)
+### Safe Expression Evaluation (Stateless `rules-engine-service`)
 - Conditional rules use a **strict declarative JSON AST** (e.g., `{"all": [{"field": "update_type", "op": "eq", "value": "NEW_BENEFICIARY"}, {"field": "currency", "op": "in", "value": ["USD", "EUR", "GBP"]}]}`).
-- Evaluated identically by **both**:
-  - Frontend React dynamic renderer (instant UX feedback)
-  - Backend Python validator in `catalog-config-service` / `request-service` (authoritative server-side enforcement — never trusts client validation!).
+- Evaluated consistently via **shared golden vectors** (`tests/golden/ast-vectors.json`) by:
+  - Frontend React dynamic renderer (`astEval.ts`, tested via `tests/test_ast_ts.mjs`)
+  - Dedicated stateless **`rules-engine-service` (`:8112`)** enforcing RE2-safe regex checks and bounded AST depth/count (`/v1/rules/evaluate`, `/evaluate-batch`, `/evaluate-form`, `/validate`), called by `catalog-config-service` and by `workflow-task-service` Temporal activities.
+- Supported widgets now include `account_lookup` / `account_code` with `autoFill` backed by `customer-service` (`:8109`) alongside `product-service` (`:8110`) taxonomy lookups.
 
 ### Supported Field Types Tailored to Financial Services
 - `currency_amount` — Exact decimal string (`"12500000.50"`, never IEEE float!) + ISO 4217 currency selector.
@@ -48,10 +49,13 @@ FormDefinition (versioned, immutable when PUBLISHED)
 
 ## 2. Multi-Task Workflow Engine (Temporal in `workflow-task-service`)
 
-`workflow-task-service` uses **Temporal** from day one (see [ADR-0007](../adr/0007-temporal-workflow-engine.md)). When a request is submitted (`request.case.created.v1`), the service starts a durable Temporal workflow (`ServiceRequestWorkflow`, ID `sr-{requestId}`) seeded with the pinned `workflow_template_version_id` JSON and projects task state into PostgreSQL (`workflow_db`) via idempotent activities for fast queue queries and hard DB-level Maker-Checker `CHECK` constraints.
+`workflow-task-service` uses **Temporal** from day one (see [ADR-0007](../adr/0007-temporal-workflow-engine.md)). When a request is submitted (`request.case.created.v1`), the service starts a durable Temporal workflow (`ServiceRequestWorkflow`, ID `sr-{tenant_id}-{request_id}` with custom `Keyword` search attribute `TenantId`) seeded with the pinned `workflow_template_version_id` JSON and projects task state into PostgreSQL (`workflow_db`) via idempotent activities for fast queue queries and hard DB-level Maker-Checker `CHECK` constraints.
 
-- **Temporal Signals:** `document_uploaded`, `document_verified`, `document_rejected`, `task_completed`, `task_approved`, `task_rejected`, `task_reassigned`, `adhoc_task_added`, `request_cancelled`.
-- **Temporal Timers:** Durable SLA warnings (75%/90%/100%), client upload link expiry reminders, and `ACCEPT_REQUIRED` handoff auto-escalation timers.
+- **Temporal Signals:** `document_verified`, `document_rejected`, `task_action` (`complete`/`approve`/`reject`), `update_sla`, and `cancel_workflow`.
+- **Temporal Timers & Version Patches:** Uses `workflow.patched()` for zero-downtime deterministic evolution:
+  - `rules-engine-activity-v1` — evaluates task `activationCondition` predicates via `evaluate_activation_conditions_activity` → `rules-engine-service`.
+  - `sla-warning-timers-v1` — durable `75%` / `90%` / `100%` milestones emitting `workflow.sla.warning.v1` and `workflow.sla.breached.v1` (re-armable via `update_sla` signal).
+  - `strict-four-eyes-v1` — enforces `FOUR_EYES_APPROVAL` action-type separation, `SKIPPED` guards, and downstream DAG cascade reset back to `PENDING_DEPS` when a verified document is later rejected.
 
 ### Example DAG: Settlement Standing Instructions (SSI) Update
 
@@ -121,13 +125,13 @@ stateDiagram-v2
     VERIFIED --> LEGAL_HOLD : Regulatory/dispute hold applied (blocks purge)
 ```
 
-### Key Financial-Services Document Controls
-1. **Never Stream Blobs Through API Pods:** Browser uploads directly to MinIO/S3 via pre-signed URL (`max 50 MB`, allow-listed MIME types + magic-byte validation on async scan).
-2. **Quarantine-First Policy:** Pre-signed download URLs are **refused** while status is `PENDING_SCAN`, `SCAN_FAILED`, or `QUARANTINED`.
-3. **Immutable Versioning:** Re-uploading a corrected client letter creates `version = 2` with `supersedes_document_id = v1`; old file stays preserved for audit trail.
-4. **Verification Checklist:** Templates specify structured verification checks (e.g., *Letterhead matches legal entity*, *Dated within 90 days*, *Authorized signatory verified against mandate*, *IBAN/BIC check-digit matches request form*).
-5. **Retention & Legal Hold:** Documents carry `retention_until` (default 7 years post request closure) and optional `legal_hold = true` preventing lifecycle deletion.
+### Key Financial-Services Document Controls (Implemented)
+1. **Never Stream Blobs Through API Pods:** Browser uploads directly to S3-compatible `pgsty/silo` (dev) / S3 (prod) via pre-signed URL (`max 50 MB`, object key `{tenant_id}/{document_id}/v{version}/{file_name}`) governed by tenant-scoped `allowed_file_formats` + magic-byte validation.
+2. **Quarantine-First, Fail-Closed Policy:** Pre-signed download URLs are **refused** (`423`) while status is `PENDING_SCAN`, `SCAN_FAILED`, or `QUARANTINED`. Any S3 read or scanner exception sets `SCAN_FAILED` (never fail-open `CLEAN`).
+3. **Zero Sync Coupling to `request-service`:** `document-service` maintains a local RLS-protected `resource_scope_projections` table fed asynchronously by `request.case.{created,updated,reassigned,status_changed}.v1` RabbitMQ events (keeping denormalized ownership aligned on reassignment).
+4. **Durable Orphan/Deletion Cleanup:** Deletes enqueue into `object_cleanup_queue` (with `object_cleanup_signals`) and a background sweeper retries strict S3 object removal with exponential backoff under `FORCE RLS`.
+5. **Governance Registries & Standalone Admin UI:** Manages `document_types`, `allowed_file_formats`, document versions, legal holds, and upload link revocation via the standalone **Document Admin UI** (`/document-admin/`, `<srt-document-admin>` + `bff-document-admin`).
 6. **Document Intake Channels (Phase 1):**
    - **Authenticated Internal Upload (FO/MO/BO)** via `bff-web`.
-   - **Secure One-Time Client Upload Link** (see [ADR-0008](../adr/0008-onetime-client-upload-links.md)) — unauthenticated capability URL (`/upload/{token}`) exposing only the generic request ref and requested doc type, SHA-256 hashed in DB, single-use/short TTL, quarantine-first AV scan.
-   - **Email-to-Case (Future / Out of Scope):** Documented future adapter feeding `request-service` and `document-service`.
+   - **Secure One-Time Client Upload Link** (see [ADR-0008](../adr/0008-onetime-client-upload-links.md)) — routed via isolated `bff-public-intake` (`:8090`, `public_intake_net`) using the **`X-Upload-Token` header** (redacted in Nginx logs and OTel spans), SHA-256 hashed in DB, single-use/short TTL, `410 Gone` on reuse/expiry/revoke.
+   - **Email-to-Case (Future / Out of Scope):** Reserved `EMAIL_INTAKE` `source_channel` slot.

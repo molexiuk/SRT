@@ -19,3 +19,7 @@ Creating a service request, orchestrating multi-task DAGs, scanning/verifying cl
 ## Consequences
 - **Positive:** Resilient to transient broker outages; zero lost audit/workflow events; simple local Docker footprint.
 - **Negative / Mitigations:** Eventual consistency (sub-second to ~2s) between request creation and task materialization; UI handles pending workflow materialization gracefully (e.g., `"Tasks initializing…"` updated via SSE). Relay polling lag and DLQ depth are alerted via Prometheus.
+
+## Implementation Update (2026-12-29)
+- Outbox polling is extracted into **7 standalone `outbox-relay` workers** (`services/outbox-relay`, one container & single DB credential per event-producing DB), polling the non-RLS UUID-only `outbox_tenant_signals` table and opening `FORCE RLS` `tenant_session` transactions.
+- Every CloudEvent envelope is **HMAC-SHA256 signed** (`srtsig`/`srtsigkid`, `EVENTS_SIGNING_REQUIRED=true`) and requires `srttenantid`; consumers verify both the signature and AMQP header `srt_tenant_id` equality fail-closed before recording in tenant-scoped `inbox_processed_events (tenant_id, consumer_name, event_id)`.

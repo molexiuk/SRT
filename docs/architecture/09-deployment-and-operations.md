@@ -1,32 +1,48 @@
 # 09 — Container Topology, Deployment, Sizing & Operations
 
-## 1. Local Container Topology (Development Reference)
+## 1. Local Container Topology (`infra/docker-compose.yml`, Project `srt-platform`)
 
-All services run in isolated containers over dedicated Docker bridge networks:
-- `edge_net`: Reverse proxy / gateway + `web-spa` static host + `bff-web`.
-- `internal_net` (`internal: true`): `bff-web` + all Python microservices + `postgres` + `rabbitmq` + `redis` + `minio` + `clamav`. Domain microservices have **zero published host ports** in production-like mode (only optional debug ports in explicit dev override).
+All containers run on **6 segmented Docker bridge networks**:
+- `edge_net`: `gateway`, `web-spa`, all 4 BFFs, and standalone admin UIs.
+- `admin_net`: Host-bound (`127.0.0.1`) management/debug ports for Postgres, RabbitMQ, Silo, Temporal UI, Jaeger, and OTel Collector.
+- `internal_net` (`internal: true`): `bff-web`, all 11 Python microservices, 7 `outbox-relay-*` workers, 11 Postgres containers, Temporal, RabbitMQ, Redis, Silo.
+- `public_intake_net` (`internal: true`): **`bff-public-intake` ↔ `document-service` only**.
+- `entitlement_admin_net` (`internal: true`): **`bff-org-entitlement-admin` ↔ `org-entitlement-service` + `identity-auth-service` only**.
+- `document_admin_net` (`internal: true`): **`bff-document-admin` ↔ `document-service` + `identity-auth-service` only**.
 
-| Container | Image Base | Internal Port | Health Check | Dev Replicas |
-| --- | --- | --- | --- | --- |
-| `gateway` | `nginx:1.27-alpine` / `envoy` | `80/443` | `/healthz` | 1 |
-| `web-spa` | Static built bundle served via `nginx` | `8081` | `/healthz` | 1 |
-| `bff-web` | `node:22-alpine` (non-root) | `8080` | `/health/ready` | 1 |
-| `identity-auth-service` | `python:3.12-slim` (non-root) | `8101` | `/health/ready` | 1 |
-| `org-entitlement-service` | `python:3.12-slim` | `8102` | `/health/ready` | 1 |
-| `catalog-config-service` | `python:3.12-slim` | `8103` | `/health/ready` | 1 |
-| `request-service` | `python:3.12-slim` | `8104` | `/health/ready` | 1 |
-| `workflow-task-service` | `python:3.12-slim` | `8105` | `/health/ready` | 1 |
-| `document-service` | `python:3.12-slim` | `8106` | `/health/ready` | 1 |
-| `notification-service` | `python:3.12-slim` | `8107` | `/health/ready` | 1 |
-| `audit-service` | `python:3.12-slim` | `8108` | `/health/ready` | 1 |
-| `postgres` | `postgres:16-alpine` | `5432` | `pg_isready` | 1 (init scripts create 8 service DBs + `temporal_db` + `temporal_visibility_db`) |
-| `temporal` | `temporalio/auto-setup:1.26` | `7233` (`8233` UI) | `temporal operator cluster health` | 1 |
-| `temporal-ui` | `temporalio/ui` | `8233` | `/healthz` | 1 |
-| `rabbitmq` | `rabbitmq:3.13-management-alpine` | `5672` (`15672` mgmt) | `rabbitmq-diagnostics ping` | 1 |
-| `redis` | `redis:7-alpine` | `6379` | `redis-cli ping` | 1 |
-| `minio` | `minio/minio` | `9000` (`9001` console) | `/minio/health/ready` | 1 |
-| `clamav` *(optional profile)* | `clamav/clamav` | `3310` | `clamdcheck` | 0–1 |
-| `otel-collector` *(optional)* | `otel/opentelemetry-collector` | `4317/4318` | `/health` | 0–1 |
+All Python services, `outbox-relay` workers, and Node BFFs inherit hardened runtime settings (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`). NGINX (`gateway`) runs with `server_tokens off`, URI token redaction (`$srt_redacted_uri`), `limit_req`/`limit_conn`, and `64k` body limit on `/api/v1/public-upload`.
+
+| Component | Image / Build | Internal Port (Host Port) | Network(s) |
+| --- | --- | --- | --- |
+| `gateway` | `nginx:1.27-alpine` | `80` (`8088`) | `edge_net` |
+| `web-spa` | `frontend/web` (React/Vite → nginx) | `8081` | `edge_net` |
+| `bff-web` | `bff/web` (Fastify/TS) | `8080` | `edge_net`, `internal_net` |
+| `bff-public-intake` | `bff/public-intake` (`node:http`) | `8090` | `edge_net`, `public_intake_net` |
+| `bff-org-entitlement-admin` | `services/org-entitlement-service/bff` | `8092` | `edge_net`, `entitlement_admin_net` |
+| `org-entitlement-admin-ui` | `services/org-entitlement-service/frontend` | `8082` (`127.0.0.1:8092`) | `edge_net` |
+| `bff-document-admin` | `services/document-service/bff` | `8094` | `edge_net`, `document_admin_net` |
+| `document-admin-ui` | `services/document-service/frontend` | `8084` (`127.0.0.1:8094`) | `edge_net` |
+| `identity-auth-service` | `services/identity-auth-service/service` | `8101` | `internal_net`, `entitlement_admin_net`, `document_admin_net` |
+| `org-entitlement-service` | `services/org-entitlement-service/service` | `8102` | `internal_net`, `entitlement_admin_net` |
+| `catalog-config-service` | `services/catalog-config-service/service` | `8103` | `internal_net` |
+| `request-service` | `services/request-service/service` | `8104` | `internal_net` |
+| `workflow-task-service` | `services/workflow-task-service/service` | `8105` | `internal_net` |
+| `document-service` | `services/document-service/service` | `8106` | `internal_net`, `public_intake_net`, `document_admin_net` |
+| `notification-service` | `services/notification-service/service` | `8107` | `internal_net` |
+| `audit-service` | `services/audit-service/service` | `8108` | `internal_net` |
+| `customer-service` | `services/customer-service/service` | `8109` | `internal_net` |
+| `product-service` | `services/product-service/service` | `8110` | `internal_net` |
+| `rules-engine-service` | `services/rules-engine-service/service` | `8112` | `internal_net` |
+| `outbox-relay-*` (×7) | `services/outbox-relay/service` | — (heartbeat `/tmp/relay.heartbeat`) | `internal_net` |
+| `postgres-*` (×11) | `postgres:16-alpine` | `5432` (`127.0.0.1:5433`–`5443`) | `internal_net`, `admin_net` |
+| `temporal` + `temporal-ui` | `temporalio/auto-setup:1.26.2`, `temporalio/ui:2.34.0` | `7233` (`127.0.0.1:8233`) | `internal_net` (+ `admin_net` UI) |
+| `rabbitmq` | `rabbitmq:3.13-management-alpine` | `5672` (`127.0.0.1:15672`) | `internal_net`, `admin_net` |
+| `redis` | `redis:7-alpine` | `6379` | `internal_net` |
+| `minio` + `minio-init` | `pgsty/silo:latest`, `pgsty/mc:latest` | `9000` (`127.0.0.1:9000`, `9001`) | `internal_net`, `admin_net` |
+| `otel-collector` *(profile)* | `otel/opentelemetry-collector-contrib:0.114.0` | `4317/4318/8889/13133` (`127.0.0.1`) | `internal_net`, `admin_net` |
+| `jaeger` *(profile)* | `jaegertracing/all-in-one:1.62.0` | `16686` (`127.0.0.1:16686`) | `internal_net`, `admin_net` |
+
+Standalone vertical-slice Compose stacks also exist for [org-entitlement-service](../../services/org-entitlement-service/docker-compose.yml) and [document-service](../../services/document-service/docker-compose.yml).
 
 ---
 
@@ -65,14 +81,10 @@ Assuming ~200–350 RPS peak read + ~30–60 RPS peak write during market open /
 
 ## 4. Observability & SLOs
 
-### Three Pillars (OpenTelemetry Native)
-1. **Traces:** W3C `traceparent` across SPA → Gateway → BFF → FastAPI → Postgres → Outbox → RabbitMQ headers → Consumer → `audit-service`.
-2. **Metrics (Prometheus):**
-   - RED metrics per route & service (`http_server_duration_ms`, error rates).
-   - Security metrics: `srt_authz_decisions_total{outcome, reason}`, `srt_authz_cache_hit_ratio`, `srt_barrier_denials_total`.
-   - Messaging health: `srt_outbox_pending_count`, `srt_outbox_oldest_age_seconds`, `srt_rmq_consumer_lag`, `srt_dlq_messages_total`.
-   - Business/Ops metrics: `srt_requests_created_total{request_type, region}`, `srt_sla_breaches_total`, `srt_ping_pong_reassignments_total`, `srt_av_quarantined_total`.
-3. **Structured JSON Logs:** Zero PII/MNPI, redacted field keys, mandatory `correlationId`, `traceId`, `service`, `actorId` (pseudonymized or internal UUID), `route`, `latencyMs`.
+### Three Pillars (OpenTelemetry Native — Implemented)
+1. **Traces:** Zero-dep [telemetry.py](../../services/_common/srt_common/telemetry.py) (all Python services) and [telemetry.ts](../../bff/web/src/lib/telemetry.ts) (`bff-web`) propagate W3C `traceparent` across HTTP, Outbox, RabbitMQ, and Consumers, with opt-in OTLP/HTTP JSON export (`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`). `otel-collector-config.yaml` scrubs `authorization`, `cookie`, `x-upload-token`, and `/public-upload/*` + `/upload/*` paths via `transform/redact` before forwarding to `jaeger:4317`.
+2. **Metrics (Prometheus `/metrics` & Collector `:8889`):** HTTP request/duration histograms, RabbitMQ consumer outcome counters, OTLP export counters, plus planned business/security gauges (`srt_authz_decisions_total`, `srt_outbox_pending_count`, `srt_dlq_messages_total`, `srt_av_quarantined_total`).
+3. **Structured JSON Logs:** Zero PII/MNPI, redacted headers & URIs, mandatory `correlationId`, `traceId`, `service`, `route`, `status`.
 
 ### Key Alerting Thresholds
 - PDP `p95 > 50 ms` or error rate `> 0.5%` (Page)
@@ -85,7 +97,10 @@ Assuming ~200–350 RPS peak read + ~30–60 RPS peak write during market open /
 
 ## 5. CI/CD, Contract Testing & Safe Schema Migrations
 
-1. **Contract Gate (PR blocker):** Spectral/Redocly lints all OpenAPI 3.1 specs; `oasdiff` detects accidental breaking API changes; JSON Schema validates all example forms/workflows; golden AST rule vectors pass in both Python and TypeScript.
-2. **Container Supply Chain:** Non-root UID, read-only root filesystem, pinned base digests, SBOM generation (Syft/CycloneDX), vulnerability scan (Trivy/Grype), signed images (Cosign).
-3. **Expand-and-Contract DB Migrations (Alembic):** Zero-downtime deployments — (1) expand (add nullable col/new index concurrently), (2) deploy code writing both, (3) backfill, (4) contract in later release. Never rename/drop a column in the same deploy as code removal.
-4. **Secrets Management:** HashiCorp Vault / cloud Secrets Manager injected via CSI driver; zero secrets committed to Git or baked into Docker layers.
+Implemented in [.github/workflows/ci.yml](../../.github/workflows/ci.yml) and `tests/run_ci_local.ps1`:
+1. **`contracts-and-lint`:** `python -m compileall -q services`, Python unit + Draft 2020-12 contract tests (`tests/`), shared golden AST vectors in TypeScript (`node tests/test_ast_ts.mjs`), Spectral lint (`.spectral.yaml`) across `contracts/openapi/*.yaml` & `contracts/events/asyncapi.yaml`, and production builds of `bff/web` and `frontend/web`.
+2. **`oasdiff-breaking`:** Runs `tufin/oasdiff breaking --fail-on ERR` against changed OpenAPI specs on PRs/pushes.
+3. **`testcontainers`:** Spins up ephemeral Postgres/Redis/RabbitMQ verifying reversible Alembic migrations across all 10 DBs, cross-DB privilege revocation, schema drift + fail-closed RLS, composite keys/FKs, append-only `audit_events`, Redis tenant prefixing, and RabbitMQ outbox/inbox.
+4. **`rls-and-multitenancy`:** Boots the full Compose stack and executes `tests/integration/test_multitenancy_isolation.py` and `tests/integration/verify_rls_live.py` (10/10 DBs, 0 drift).
+5. **Expand-and-Contract DB Migrations (Alembic):** Each service owns `db/alembic.ini` and `db/migrations/versions/` with `AUTO_RUN_MIGRATIONS` toggle for initContainer/Job deployments.
+6. **Container Supply Chain & Secrets:** Non-root UIDs, `cap_drop: [ALL]`, `no-new-privileges`, read-only root filesystems, `/tmp` tmpfs. Secrets injected via Vault / Secrets Manager in prod.
