@@ -78,6 +78,16 @@ if ($WithOasdiff) {
 Write-Host "==> 5. Building BFF & Web SPA" -ForegroundColor Cyan
 npm --prefix "$RepoRoot\bff\web" run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm --prefix "$RepoRoot\bff\public-intake" run build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm --prefix "$RepoRoot\services\org-entitlement-service\bff" run build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm --prefix "$RepoRoot\services\org-entitlement-service\frontend" run build:all
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm --prefix "$RepoRoot\services\document-service\bff" run build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm --prefix "$RepoRoot\services\document-service\frontend" run build:all
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 npm --prefix "$RepoRoot\frontend\web" run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

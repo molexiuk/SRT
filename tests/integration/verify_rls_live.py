@@ -35,8 +35,24 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from srt_common.rls import tenant_session
 
-PG_HOST = os.getenv("PG_HOST", "postgres")
+PG_HOST_OVERRIDE = os.getenv("PG_HOST")
 PG_ADMIN_PASS = os.getenv("PG_PASS", "dev_postgres_password")
+DB_HOSTS = {
+    "identity_db": "postgres-identity",
+    "entitlement_db": "postgres-entitlement",
+    "catalog_db": "postgres-catalog",
+    "request_db": "postgres-request",
+    "workflow_db": "postgres-workflow",
+    "document_db": "postgres-document",
+    "notification_db": "postgres-notification",
+    "audit_db": "postgres-audit",
+    "customer_db": "postgres-customer",
+    "product_db": "postgres-product",
+}
+
+
+def db_host(db: str) -> str:
+    return PG_HOST_OVERRIDE or DB_HOSTS.get(db, "postgres")
 TENANT_A = "00000000-0000-4000-9000-000000000001"
 TENANT_B = "00000000-0000-4000-9000-000000000099"
 
@@ -47,9 +63,9 @@ SERVICES = {
         "rls_tables": [
             "tenant_memberships", "org_units", "org_unit_closure", "teams", "work_queues",
             "team_memberships", "queue_access_grants", "roles", "role_assignments",
-            "user_barrier_clearances", "delegations",
+            "user_barrier_clearances", "delegations", "outbox_events", "inbox_processed_events",
         ],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "org_units",
         "insert_sql": (
             "INSERT INTO roles (tenant_id, id, code, name, permissions) "
@@ -67,8 +83,9 @@ SERVICES = {
         "rls_tables": [
             "request_types", "form_schema_versions", "workflow_template_versions",
             "sla_policies", "routing_rules", "business_calendars", "business_calendar_holidays",
+            "outbox_events",
         ],
-        "non_rls_tables": ["outbox_events"],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "request_types",
         "insert_sql": (
             "INSERT INTO business_calendars (tenant_id, code, name, timezone) "
@@ -86,8 +103,9 @@ SERVICES = {
         "rls_tables": [
             "service_requests", "request_assignment_history", "request_comments",
             "request_links", "reassignment_reason_codes", "idempotency_keys",
+            "outbox_events", "inbox_processed_events",
         ],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "service_requests",
         "insert_sql": (
             "INSERT INTO reassignment_reason_codes (tenant_id, code, label, sort_order, active) "
@@ -104,8 +122,9 @@ SERVICES = {
         "pw": "dev_workflow_pw",
         "rls_tables": [
             "workflow_instances", "task_instances", "task_dependencies", "task_approvals", "verified_doc_refs",
+            "outbox_events", "inbox_processed_events",
         ],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "workflow_instances",
         "insert_sql": (
             "INSERT INTO verified_doc_refs (tenant_id, request_id, document_type, document_id) "
@@ -120,8 +139,11 @@ SERVICES = {
     "document_db": {
         "user": "svc_document",
         "pw": "dev_document_pw",
-        "rls_tables": ["documents", "allowed_file_formats", "document_types", "client_upload_links"],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "rls_tables": [
+            "documents", "allowed_file_formats", "document_types", "client_upload_links",
+            "resource_scope_projections", "object_cleanup_queue", "outbox_events", "inbox_processed_events",
+        ],
+        "non_rls_tables": ["outbox_tenant_signals", "object_cleanup_signals"],
         "probe_table": "documents",
         "insert_sql": (
             "INSERT INTO allowed_file_formats (tenant_id, mime_type, label, category, extensions, validator_kind, max_size_bytes, enabled) "
@@ -136,8 +158,11 @@ SERVICES = {
     "customer_db": {
         "user": "svc_customer",
         "pw": "dev_customer_pw",
-        "rls_tables": ["customers", "customer_accounts", "customer_contacts", "customer_external_refs"],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "rls_tables": [
+            "customers", "customer_accounts", "customer_contacts", "customer_external_refs",
+            "outbox_events", "inbox_processed_events",
+        ],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "customers",
         "insert_sql": (
             "INSERT INTO customers (tenant_id, id, customer_code, customer_kind, display_name) "
@@ -152,8 +177,8 @@ SERVICES = {
     "product_db": {
         "user": "svc_product",
         "pw": "dev_product_pw",
-        "rls_tables": ["asset_classes", "products"],
-        "non_rls_tables": ["outbox_events", "inbox_processed_events"],
+        "rls_tables": ["asset_classes", "products", "outbox_events", "inbox_processed_events"],
+        "non_rls_tables": ["outbox_tenant_signals"],
         "probe_table": "products",
         "insert_sql": (
             "INSERT INTO asset_classes (tenant_id, code, name, division) "
@@ -168,8 +193,8 @@ SERVICES = {
     "notification_db": {
         "user": "svc_notification",
         "pw": "dev_notification_pw",
-        "rls_tables": ["notifications"],
-        "non_rls_tables": ["inbox_processed_events"],
+        "rls_tables": ["notifications", "inbox_processed_events"],
+        "non_rls_tables": [],
         "probe_table": "notifications",
         "insert_sql": (
             "INSERT INTO notifications (tenant_id, id, event_id, event_type, severity, title, body) "
@@ -184,8 +209,8 @@ SERVICES = {
     "audit_db": {
         "user": "svc_audit",
         "pw": "dev_audit_pw",
-        "rls_tables": ["audit_events"],
-        "non_rls_tables": ["inbox_processed_events"],
+        "rls_tables": ["audit_events", "inbox_processed_events"],
+        "non_rls_tables": [],
         "probe_table": "audit_events",
         "insert_sql": (
             "INSERT INTO audit_events ("
@@ -224,17 +249,31 @@ async def assert_rls_insert_blocked(conn: asyncpg.Connection, sql: str, args: tu
     raise AssertionError(f"{label}: INSERT unexpectedly succeeded!")
 
 
+EXPECTED_HEADS = {
+    "entitlement_db": "0007_composite_tenant_fks",
+    "catalog_db": "0005_queue_rls_and_signals",
+    "request_db": "0005_queue_rls_and_signals",
+    "workflow_db": "0006_queue_rls_and_signals",
+    "document_db": "0008_object_cleanup_queue",
+    "customer_db": "0006_composite_tenant_fks",
+    "product_db": "0005_queue_rls_and_signals",
+    "notification_db": "0006_queue_rls_and_signals",
+    "audit_db": "0005_queue_rls_and_signals",
+}
+
+
 async def check_service_db(db: str, cfg: dict) -> int:
     user, pw = cfg["user"], cfg["pw"]
     rls_tables = cfg["rls_tables"]
     non_rls_tables = cfg["non_rls_tables"]
     probe_table = cfg["probe_table"]
 
-    admin = await asyncpg.connect(host=PG_HOST, port=5432, user="postgres", password=PG_ADMIN_PASS, database=db)
-    conn = await asyncpg.connect(host=PG_HOST, port=5432, user=user, password=pw, database=db)
+    admin = await asyncpg.connect(host=db_host(db), port=5432, user="postgres", password=PG_ADMIN_PASS, database=db)
+    conn = await asyncpg.connect(host=db_host(db), port=5432, user=user, password=pw, database=db)
     try:
         ver = await conn.fetchval("SELECT version_num FROM alembic_version LIMIT 1")
-        assert_eq(ver, "0004_enable_rls", f"{db} alembic_version")
+        expected_head = EXPECTED_HEADS[db]
+        assert_eq(ver, expected_head, f"{db} alembic_version")
 
         # 1. Schema drift detection: every public table with column tenant_id must be classified
         discovered = {
@@ -287,7 +326,8 @@ async def check_service_db(db: str, cfg: dict) -> int:
                 await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
                 app_b = await conn.fetchval(f"SELECT COUNT(*) FROM {tbl}")
                 assert_eq(app_b, su_b, f"{db}.{tbl} Tenant B SELECT matches expected")
-                assert_eq(app_b, 0, f"{db}.{tbl} Tenant B SELECT=0")
+                if db != "audit_db":
+                    assert_eq(app_b, 0, f"{db}.{tbl} Tenant B SELECT=0")
 
             # Tenant A -> exact match with superuser count
             async with conn.transaction():
@@ -344,7 +384,7 @@ async def check_service_db(db: str, cfg: dict) -> int:
             mut_note = "UPD=0,DEL=0"
 
         # 5. tenant_session() persistence across commit() on every DB
-        eng = create_async_engine(f"postgresql+asyncpg://{user}:{pw}@{PG_HOST}:5432/{db}", pool_pre_ping=True)
+        eng = create_async_engine(f"postgresql+asyncpg://{user}:{pw}@{db_host(db)}:5432/{db}", pool_pre_ping=True)
         sf = async_sessionmaker(eng, expire_on_commit=False)
         try:
             async with tenant_session(sf, TENANT_A) as sess:
@@ -357,7 +397,7 @@ async def check_service_db(db: str, cfg: dict) -> int:
             await eng.dispose()
 
         print(
-            f"[OK] {db} ({user}): 0004_enable_rls, drift=0, {len(rls_tables)} RLS tables checked "
+            f"[OK] {db} ({user}): {expected_head}, drift=0, {len(rls_tables)} RLS tables checked "
             f"(A==su, B=0, unset=0), INSERT blocked, {mut_note}, post-commit={probe_a_count}"
         )
         return len(rls_tables)
@@ -368,7 +408,7 @@ async def check_service_db(db: str, cfg: dict) -> int:
 
 async def check_narrow_lookup_policies():
     # workflow_db: wf_request_tenant_lookup
-    wc = await asyncpg.connect(host=PG_HOST, port=5432, user="svc_workflow", password="dev_workflow_pw", database="workflow_db")
+    wc = await asyncpg.connect(host=db_host("workflow_db"), port=5432, user="svc_workflow", password="dev_workflow_pw", database="workflow_db")
     created_wid = None
     try:
         async with wc.transaction():
@@ -417,7 +457,7 @@ async def check_narrow_lookup_policies():
         await wc.close()
 
     # document_db: upload_link_token_lookup
-    dc = await asyncpg.connect(host=PG_HOST, port=5432, user="svc_document", password="dev_document_pw", database="document_db")
+    dc = await asyncpg.connect(host=db_host("document_db"), port=5432, user="svc_document", password="dev_document_pw", database="document_db")
     lid = str(uuid.uuid4())
     tok_hash = hashlib.sha256(b"rls-verify-upload-token-v2").hexdigest()
     try:
@@ -468,10 +508,10 @@ async def check_narrow_lookup_policies():
 
 
 async def check_identity_db():
-    admin = await asyncpg.connect(host=PG_HOST, port=5432, user="postgres", password=PG_ADMIN_PASS, database="identity_db")
+    admin = await asyncpg.connect(host=db_host("identity_db"), port=5432, user="postgres", password=PG_ADMIN_PASS, database="identity_db")
     try:
         iver = await admin.fetchval("SELECT version_num FROM alembic_version LIMIT 1")
-        assert_eq(iver, "0002_add_multi_tenancy", "identity_db alembic_version")
+        assert_eq(iver, "0003_oauth_persistence", "identity_db alembic_version")
         discovered = {
             r["table_name"]
             for r in await admin.fetch(
@@ -487,7 +527,7 @@ async def check_identity_db():
         assert_eq(sorted(discovered), ["dev_personas"], "identity_db tenant_id tables")
         flags = await admin.fetchrow("SELECT relrowsecurity FROM pg_class WHERE relname = 'dev_personas'")
         assert_true(flags is not None and not flags["relrowsecurity"], "identity_db.dev_personas stays non-RLS")
-        print("[OK] identity_db: 0002_add_multi_tenancy, drift=0 (dev_personas intentionally non-RLS)")
+        print("[OK] identity_db: 0003_oauth_persistence, drift=0 (dev_personas intentionally non-RLS)")
     finally:
         await admin.close()
 

@@ -5,18 +5,25 @@ import {
   Bell,
   CheckCircle2,
   ClipboardList,
+  Clock,
   Download,
   Edit3,
   FileCheck2,
+  FileText,
+  Flame,
   Inbox,
   Link2,
   Lock,
   LogOut,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   PlusCircle,
   Search,
   Settings2,
   ShieldCheck,
+  Sun,
   Trash2,
   Upload,
   Users,
@@ -26,10 +33,39 @@ import { DynamicFormRenderer } from "./components/dynamic-form/DynamicFormRender
 import { FormSchema } from "./components/dynamic-form/astEval";
 import { CatalogAdminPage } from "./pages/CatalogAdminPage";
 import { ClientUploadPage } from "./pages/ClientUploadPage";
+import { DocumentAdminPage } from "./pages/DocumentAdminPage";
 import { OrgAdminPage } from "./pages/OrgAdminPage";
 import { buildAcceptAttr, formatMimeLabels } from "./utils/fileTypes";
 
-type NavKey = "workbench" | "new" | "tasks" | "audit" | "catalog" | "org" | "detail";
+type NavKey = "workbench" | "new" | "tasks" | "audit" | "catalog" | "documents" | "org" | "detail";
+type Theme = "light" | "dark";
+
+function readInitialTheme(): Theme {
+  try {
+    const saved = localStorage.getItem("srt:theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function readInitialCollapsed(): boolean {
+  try {
+    return localStorage.getItem("srt:sidebar-collapsed") === "true";
+  } catch {
+    return false;
+  }
+}
+
+function initialsOf(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? "")
+    .join("") || "?";
+}
 
 interface UserSession {
   userId: string;
@@ -75,6 +111,27 @@ function buildWorkbenchUrl(view: string, q: string): string {
   return s ? `/?${s}` : "/";
 }
 
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw, window.location.origin);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function parseAppRoute():
   | { nav: "workbench"; wbView: string; q: string }
   | { nav: "new"; requestTypeCode?: string }
@@ -82,35 +139,59 @@ function parseAppRoute():
   | { nav: "tasks"; taskTab: string }
   | { nav: "audit" }
   | { nav: "catalog" }
+  | { nav: "documents" }
   | { nav: "org" } {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   const qs = new URLSearchParams(window.location.search);
   const mDetail = path.match(/^\/requests\/([^/]+)$/);
   if (mDetail && mDetail[1] !== "new") {
-    return { nav: "detail", requestId: decodeURIComponent(mDetail[1]) };
+    return { nav: "detail", requestId: safeDecode(mDetail[1]) };
   }
   const mNewType = path.match(/^\/requests\/new\/([^/]+)$/);
   if (mNewType) {
-    return { nav: "new", requestTypeCode: decodeURIComponent(mNewType[1]) };
+    return { nav: "new", requestTypeCode: safeDecode(mNewType[1]) };
   }
   if (path === "/requests/new") return { nav: "new" };
   if (path === "/tasks") return { nav: "tasks", taskTab: qs.get("tab") || "queue_open" };
   if (path === "/audit") return { nav: "audit" };
   if (path.startsWith("/admin/catalog")) return { nav: "catalog" };
+  if (path.startsWith("/admin/documents")) return { nav: "documents" };
   if (path.startsWith("/admin/org")) return { nav: "org" };
   return { nav: "workbench", wbView: qs.get("view") || "my_queues", q: qs.get("q") || "" };
 }
 
 export default function App() {
-  // Public unauthenticated capability-token route: /upload/<token>
-  const matchUpload = window.location.pathname.match(/^\/upload\/([^/]+)$/);
-  if (matchUpload) return <ClientUploadPage token={decodeURIComponent(matchUpload[1])} />;
+  // Public unauthenticated capability-token route: /upload#<token> (fragment never sent to server)
+  if (window.location.pathname === "/upload") {
+    const rawHash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
+    return <ClientUploadPage token={safeDecode(rawHash)} />;
+  }
 
   const [session, setSession] = useState<UserSession | null>(null);
   const [personas, setPersonas] = useState<any[]>([]);
   const [booting, setBooting] = useState(true);
   const [nav, setNav] = useState<NavKey>("workbench");
   const [banner, setBanner] = useState<{ kind: "ok" | "err" | "warn"; msg: string } | null>(null);
+  const [theme, setTheme] = useState<Theme>(readInitialTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialCollapsed);
+  const [wbPriorityFilter, setWbPriorityFilter] = useState<string>("ALL");
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("srt:theme", theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("srt:sidebar-collapsed", String(sidebarCollapsed));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
 
   // Workbench state
   const [wbView, setWbView] = useState("my_queues");
@@ -289,6 +370,12 @@ export default function App() {
     if (historyMode) navigateUrl("/admin/catalog", historyMode);
   }, []);
 
+  const openDocumentAdmin = useCallback((historyMode: "push" | "replace" | false = "push") => {
+    setNav("documents");
+    document.title = "Document Admin · SRT";
+    if (historyMode) navigateUrl("/admin/documents", historyMode);
+  }, []);
+
   const openOrgAdmin = useCallback((historyMode: "push" | "replace" | false = "push") => {
     setNav("org");
     document.title = "Org & Access Admin · SRT";
@@ -308,12 +395,14 @@ export default function App() {
       await loadAudit(false);
     } else if (route.nav === "catalog" && (sess.permissions.includes("catalog:config:author") || sess.permissions.includes("catalog:routing:manage") || sess.permissions.includes("document:type:manage"))) {
       openCatalogAdmin(false);
+    } else if (route.nav === "documents" && (sess.permissions.includes("document:type:manage") || sess.permissions.includes("document:file:verify") || sess.permissions.includes("document:file:place_hold"))) {
+      openDocumentAdmin(false);
     } else if (route.nav === "org" && sess.permissions.includes("entitlement:org:manage")) {
       openOrgAdmin(false);
     } else {
       await goWorkbench(route.nav === "workbench" ? route.wbView : "my_queues", route.nav === "workbench" ? route.q : "", false);
     }
-  }, [loadWorkspace, openIntake, pickRequestType, loadTasks, loadAudit, openCatalogAdmin, openOrgAdmin, goWorkbench]);
+  }, [loadWorkspace, openIntake, pickRequestType, loadTasks, loadAudit, openCatalogAdmin, openDocumentAdmin, openOrgAdmin, goWorkbench]);
 
   useEffect(() => {
     if (!session) {
@@ -329,17 +418,21 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [session, applyRouteFromUrl]);
 
+  const sseStateRef = useRef({ nav, wbView, wbSearch, selectedReqId, editing, loadWorkbench, loadWorkspace });
+  sseStateRef.current = { nav, wbView, wbSearch, selectedReqId, editing, loadWorkbench, loadWorkspace };
+
   useEffect(() => {
     if (!session) return;
     apiFetch<{ unreadCount: number }>("/notifications").then((n) => setNotifCount(n.unreadCount)).catch(() => {});
     const es = new EventSource("/api/v1/stream", { withCredentials: true });
     es.addEventListener("srt", () => {
-      if (nav === "workbench") void loadWorkbench(wbView, wbSearch);
-      if (selectedReqId && nav === "detail" && !editing) void loadWorkspace(selectedReqId, false);
+      const s = sseStateRef.current;
+      if (s.nav === "workbench") void s.loadWorkbench(s.wbView, s.wbSearch);
+      if (s.selectedReqId && s.nav === "detail" && !s.editing) void s.loadWorkspace(s.selectedReqId, false);
       apiFetch<{ unreadCount: number }>("/notifications").then((n) => setNotifCount(n.unreadCount)).catch(() => {});
     });
     return () => es.close();
-  }, [session, wbView, wbSearch, loadWorkbench, selectedReqId, nav, editing, loadWorkspace]);
+  }, [session]);
 
   const loginPersona = async (personaId: string) => {
     const res = await apiFetch<UserSession>("/auth/dev-persona", {
@@ -388,7 +481,7 @@ export default function App() {
 
   const doTaskAction = async (taskId: string, action: string, body: Record<string, any> = {}) => {
     try {
-      await apiFetch(`/tasks/${taskId}/actions/${action}`, { method: "POST", body: JSON.stringify(body) });
+      await apiFetch(`/tasks/${encodeURIComponent(taskId)}/actions/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(body) });
       flash("ok", `Task action "${action}" completed.`);
       if (selectedReqId) await loadWorkspace(selectedReqId);
       if (nav === "tasks") await loadTasks(taskTab);
@@ -405,7 +498,7 @@ export default function App() {
     let fail = 0;
     for (const rid of targetIds) {
       try {
-        await apiFetch(`/requests/${rid}/reassign`, { method: "POST", body: JSON.stringify(reassignForm) });
+        await apiFetch(`/requests/${encodeURIComponent(rid)}/reassign`, { method: "POST", body: JSON.stringify(reassignForm) });
         ok += 1;
       } catch {
         fail += 1;
@@ -424,7 +517,7 @@ export default function App() {
     let fail = 0;
     for (const rid of selectedIds) {
       try {
-        await apiFetch(`/requests/${rid}/claim`, { method: "POST" });
+        await apiFetch(`/requests/${encodeURIComponent(rid)}/claim`, { method: "POST" });
         ok += 1;
       } catch {
         fail += 1;
@@ -439,7 +532,7 @@ export default function App() {
     const req = workspace.request;
     const expectedVer = req.rowVersion ?? 1;
     try {
-      await apiFetch(`/requests/${req.id}`, {
+      await apiFetch(`/requests/${encodeURIComponent(req.id)}`, {
         method: "PATCH",
         headers: { "If-Match": `"${expectedVer}"` },
         body: JSON.stringify({ title: editTitle, priority: editPriority, payload: editValues }),
@@ -449,7 +542,7 @@ export default function App() {
       await loadWorkspace(req.id);
     } catch (err: any) {
       if (err.status === 412) {
-        const latest = await apiFetch<any>(`/requests/${req.id}/workspace`);
+        const latest = await apiFetch<any>(`/requests/${encodeURIComponent(req.id)}/workspace`);
         const rows: { field: string; yours: string; server: string }[] = [];
         if (editTitle !== latest.request.title) rows.push({ field: "title", yours: editTitle, server: latest.request.title });
         if (editPriority !== latest.request.priority) rows.push({ field: "priority", yours: editPriority, server: latest.request.priority });
@@ -469,8 +562,10 @@ export default function App() {
 
   const downloadDoc = async (docId: string) => {
     try {
-      const res = await apiFetch<{ downloadUrl: string }>(`/documents/${docId}/download-url`, { method: "POST" });
-      window.open(res.downloadUrl, "_blank", "noopener,noreferrer");
+      const res = await apiFetch<{ downloadUrl: string }>(`/documents/${encodeURIComponent(docId)}/download-url`, { method: "POST" });
+      const safe = safeHttpUrl(res.downloadUrl);
+      if (!safe) throw new Error("Unsafe download URL returned.");
+      window.open(safe, "_blank", "noopener,noreferrer");
     } catch (err: any) {
       flash("err", err.message);
     }
@@ -478,7 +573,7 @@ export default function App() {
 
   const toggleLegalHold = async (docId: string, nextHold: boolean) => {
     try {
-      await apiFetch(`/documents/${docId}/legal-hold`, {
+      await apiFetch(`/documents/${encodeURIComponent(docId)}/legal-hold`, {
         method: "POST",
         body: JSON.stringify({ legalHold: nextHold, reason: nextHold ? "Compliance/Ops retention hold" : "Hold released" }),
       });
@@ -491,7 +586,7 @@ export default function App() {
 
   const revokeUploadLink = async (linkId: string) => {
     try {
-      await apiFetch(`/upload-links/${linkId}/revoke`, { method: "POST" });
+      await apiFetch(`/upload-links/${encodeURIComponent(linkId)}/revoke`, { method: "POST" });
       flash("ok", "One-time upload link revoked.");
       if (selectedReqId) await loadWorkspace(selectedReqId);
     } catch (err: any) {
@@ -503,7 +598,7 @@ export default function App() {
     e.preventDefault();
     if (!selectedReqId) return;
     try {
-      await apiFetch(`/requests/${selectedReqId}/tasks`, {
+      await apiFetch(`/requests/${encodeURIComponent(selectedReqId)}/tasks`, {
         method: "POST",
         body: JSON.stringify({
           title: adhocForm.title,
@@ -554,7 +649,7 @@ export default function App() {
     if (!workspace) return;
     try {
       const allowedDocs = getWorkspaceDocTypes(workspace).map((d) => d.documentType);
-      const res = await apiFetch<any>(`/requests/${workspace.request.id}/upload-links`, {
+      const res = await apiFetch<any>(`/requests/${encodeURIComponent(workspace.request.id)}/upload-links`, {
         method: "POST",
         body: JSON.stringify({
           requestNumberLabel: workspace.request.requestNumber,
@@ -579,7 +674,7 @@ export default function App() {
     }
     try {
       const hash = await sha256Hex(uploadFile);
-      const intent = await apiFetch<any>(`/requests/${workspace.request.id}/documents/upload-intent`, {
+      const intent = await apiFetch<any>(`/requests/${encodeURIComponent(workspace.request.id)}/documents/upload-intent`, {
         method: "POST",
         body: JSON.stringify({
           documentType: uploadDocType,
@@ -589,9 +684,21 @@ export default function App() {
           sha256Hex: hash,
         }),
       });
-      const putResp = await fetch(intent.uploadUrl, { method: "PUT", headers: intent.requiredHeaders, body: uploadFile });
-      if (!putResp.ok) throw new Error("MinIO upload failed");
-      await apiFetch(`/documents/${intent.documentId}/complete`, { method: "POST" });
+      const safeUploadUrl = safeHttpUrl(intent.uploadUrl);
+      if (!safeUploadUrl) throw new Error("Unsafe upload URL returned.");
+      let uploadResp: Response;
+      if (intent.uploadMethod === "POST" && intent.formFields) {
+        const form = new FormData();
+        for (const [k, v] of Object.entries(intent.formFields as Record<string, string>)) {
+          form.append(k, v);
+        }
+        form.append("file", uploadFile);
+        uploadResp = await fetch(safeUploadUrl, { method: "POST", body: form });
+      } else {
+        uploadResp = await fetch(safeUploadUrl, { method: "PUT", headers: intent.requiredHeaders, body: uploadFile });
+      }
+      if (!uploadResp.ok) throw new Error("MinIO upload failed");
+      await apiFetch(`/documents/${encodeURIComponent(intent.documentId)}/complete`, { method: "POST" });
       setUploadFile(null);
       if (uploadInputRef.current) uploadInputRef.current.value = "";
       flash("ok", "Document uploaded — running AV scan.");
@@ -609,7 +716,7 @@ export default function App() {
   const removeDoc = async (docId: string) => {
     if (!selectedReqId) return;
     try {
-      await apiFetch(`/documents/${docId}`, { method: "DELETE" });
+      await apiFetch(`/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
       flash("ok", "Document removed.");
       await loadWorkspace(selectedReqId);
     } catch (err: any) {
@@ -619,11 +726,21 @@ export default function App() {
 
   const verifyDoc = async (docId: string, decision: "VERIFIED" | "REJECTED") => {
     try {
-      await apiFetch(`/documents/${docId}/verify`, {
+      const targetDoc = workspace?.documents?.find((d: any) => d.id === docId);
+      const dtDef = workspace?.documentTypes?.find((dt: any) => dt.code === targetDoc?.documentType);
+      const reqChecks: Array<{ checkKey: string }> =
+        Array.isArray(dtDef?.verificationChecklist) && dtDef.verificationChecklist.length > 0
+          ? dtDef.verificationChecklist
+          : [{ checkKey: "ops_verified" }];
+      const checklistResults = reqChecks.map((item) => ({
+        checkKey: item.checkKey,
+        passed: decision === "VERIFIED",
+      }));
+      await apiFetch(`/documents/${encodeURIComponent(docId)}/verify`, {
         method: "POST",
         body: JSON.stringify({
           decision,
-          checklistResults: [{ checkKey: "ops_verified", passed: decision === "VERIFIED" }],
+          checklistResults,
           rejectionReason: decision === "REJECTED" ? "Signature or details mismatch" : undefined,
         }),
       });
@@ -638,7 +755,7 @@ export default function App() {
     e.preventDefault();
     if (!selectedReqId || !commentBody.trim()) return;
     try {
-      await apiFetch(`/requests/${selectedReqId}/comments`, {
+      await apiFetch(`/requests/${encodeURIComponent(selectedReqId)}/comments`, {
         method: "POST",
         body: JSON.stringify({ body: commentBody, visibility: commentVis }),
       });
@@ -649,25 +766,38 @@ export default function App() {
     }
   };
 
-  if (booting) return <div className="login-page" style={{ color: "#fff" }}>Loading SRT Platform…</div>;
+  if (booting) return <div className="login-page" style={{ color: "#cbd5e1" }}>Loading SRT Platform…</div>;
 
   if (!session) {
     return (
       <div className="login-page">
         <div className="login-box">
-          <div className="row" style={{ marginBottom: 4 }}>
-            <ShieldCheck size={24} color="#0b66c3" />
-            <h1 style={{ margin: 0, fontSize: 22 }}>CIB &amp; Capital Markets SRT</h1>
+          <div className="login-eyebrow"><ShieldCheck size={12} /> CIB &amp; Capital Markets Platform</div>
+          <div className="row-between" style={{ alignItems: "flex-start" }}>
+            <div>
+              <h1 style={{ margin: 0, fontSize: 24, letterSpacing: "-0.025em" }}>Service Request Tracking</h1>
+              <p className="muted" style={{ marginTop: 6, marginBottom: 0, maxWidth: 640 }}>
+                Local OIDC dev login (swappable for Entra ID / Okta / Ping). Pick a persona to explore org-scoped queues,
+                dynamic forms, Temporal workflows, one-time upload links, four-eyes SoD, and immutable audit trails.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="topbar-btn topbar-btn-icon"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
           </div>
-          <p className="muted" style={{ marginTop: 4 }}>
-            Local OIDC dev login (swappable for corporate Entra ID / Okta / Ping). Pick a persona to test org-scoped queues,
-            dynamic forms, Temporal tasks, one-time upload links, four-eyes SoD, and audit trails.
-          </p>
           <div className="persona-grid">
             {personas.map((p) => (
               <button key={p.persona_id} className="persona-card" onClick={() => void loginPersona(p.persona_id)}>
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>{p.display_name}</div>
-                <div className="muted" style={{ fontSize: 12 }}>{p.description}</div>
+                <span className="avatar avatar-lg">{initialsOf(p.display_name)}</span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 3, fontSize: 13.5 }}>{p.display_name}</div>
+                  <div className="muted" style={{ fontSize: 12, lineHeight: 1.4 }}>{p.description}</div>
+                </div>
               </button>
             ))}
           </div>
@@ -688,44 +818,84 @@ export default function App() {
   const canManageRouting = session.permissions.includes("catalog:routing:manage");
   const canManageDocTypes = session.permissions.includes("document:type:manage");
   const canCatalogAdmin = canAuthorCatalog || canManageRouting || canManageDocTypes;
+  const canDocumentAdmin = canManageDocTypes || canVerify || canLegalHold;
   const canOrgAdmin = session.permissions.includes("entitlement:org:manage");
 
-  return (
-    <div className="shell">
-      <aside className="sidebar">
-        <div className="brand"><ShieldCheck size={18} /> SRT Operations</div>
-        <div className="brand-sub">CIB &amp; Capital Markets · Temporal</div>
+  const criticalCount = requests.filter((r) => r.priority === "CRITICAL").length;
+  const awaitingClientCount = requests.filter((r) => r.status === "AWAITING_CLIENT").length;
+  const pingPongCount = requests.filter((r) => r.pingPongAlert).length;
+  const filteredRequests = requests.filter((r) => {
+    if (wbPriorityFilter === "ALL") return true;
+    if (wbPriorityFilter === "PING_PONG") return Boolean(r.pingPongAlert);
+    return r.priority === wbPriorityFilter;
+  });
 
-        <button className={`nav-btn ${nav === "workbench" ? "active" : ""}`} onClick={() => void goWorkbench(wbView, wbSearch, "push")}>
-          <Inbox size={16} /> Queue Workbench
+  return (
+    <div className={`shell ${sidebarCollapsed ? "collapsed" : ""}`}>
+      <aside className="sidebar">
+        <div className="brand-row">
+          <div className="brand">
+            <span className="brand-mark"><ShieldCheck size={17} /></span>
+            <div className="brand-text">
+              <span>SRT Operations</span>
+              <span className="brand-sub">CIB · Temporal</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="collapse-btn"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+          </button>
+        </div>
+
+        <div className="nav-section-label">Operations</div>
+        <button className={`nav-btn ${nav === "workbench" ? "active" : ""}`} title="Queue Workbench" onClick={() => void goWorkbench(wbView, wbSearch, "push")}>
+          <Inbox size={16} /> <span className="nav-label">Queue Workbench</span>
         </button>
-        <button className={`nav-btn ${nav === "new" ? "active" : ""}`} onClick={() => void openIntake("push")}>
-          <PlusCircle size={16} /> New Service Request
+        <button className={`nav-btn ${nav === "new" ? "active" : ""}`} title="New Service Request" onClick={() => void openIntake("push")}>
+          <PlusCircle size={16} /> <span className="nav-label">New Service Request</span>
         </button>
-        <button className={`nav-btn ${nav === "tasks" ? "active" : ""}`} onClick={() => void loadTasks("queue_open", "push")}>
-          <ClipboardList size={16} /> Tasks &amp; Four-Eyes
+        <button className={`nav-btn ${nav === "tasks" ? "active" : ""}`} title="Tasks & Four-Eyes" onClick={() => void loadTasks("queue_open", "push")}>
+          <ClipboardList size={16} /> <span className="nav-label">Tasks &amp; Four-Eyes</span>
         </button>
+
+        {(canAudit || canCatalogAdmin || canDocumentAdmin || canOrgAdmin) && (
+          <div className="nav-section-label" style={{ marginTop: 8 }}>Administration</div>
+        )}
         {canAudit && (
-          <button className={`nav-btn ${nav === "audit" ? "active" : ""}`} onClick={() => void loadAudit("push")}>
-            <FileCheck2 size={16} /> Compliance Audit
+          <button className={`nav-btn ${nav === "audit" ? "active" : ""}`} title="Compliance Audit" onClick={() => void loadAudit("push")}>
+            <FileCheck2 size={16} /> <span className="nav-label">Compliance Audit</span>
           </button>
         )}
         {canCatalogAdmin && (
-          <button className={`nav-btn ${nav === "catalog" ? "active" : ""}`} onClick={() => openCatalogAdmin("push")}>
-            <Settings2 size={16} /> Catalog Admin
+          <button className={`nav-btn ${nav === "catalog" ? "active" : ""}`} title="Catalog Admin" onClick={() => openCatalogAdmin("push")}>
+            <Settings2 size={16} /> <span className="nav-label">Catalog Admin</span>
+          </button>
+        )}
+        {canDocumentAdmin && (
+          <button className={`nav-btn ${nav === "documents" ? "active" : ""}`} title="Document Admin" onClick={() => openDocumentAdmin("push")}>
+            <FileText size={16} /> <span className="nav-label">Document Admin</span>
           </button>
         )}
         {canOrgAdmin && (
-          <button className={`nav-btn ${nav === "org" ? "active" : ""}`} onClick={() => openOrgAdmin("push")}>
-            <Users size={16} /> Org &amp; Access Admin
+          <button className={`nav-btn ${nav === "org" ? "active" : ""}`} title="Org & Access Admin" onClick={() => openOrgAdmin("push")}>
+            <Users size={16} /> <span className="nav-label">Org &amp; Access Admin</span>
           </button>
         )}
 
         <div className="sidebar-footer">
-          <div className="persona-name">{session.displayName}</div>
-          <div className="persona-org">{session.orgUnit?.name}</div>
-          <button className="nav-btn" style={{ paddingLeft: 0 }} onClick={() => void logout()}>
-            <LogOut size={14} /> Switch Persona / Sign Out
+          <div className="persona-row">
+            <span className="avatar avatar-sm">{initialsOf(session.displayName)}</span>
+            <div className="persona-meta">
+              <div className="persona-name">{session.displayName}</div>
+              <div className="persona-org">{session.orgUnit?.name}</div>
+            </div>
+          </div>
+          <button className="nav-btn" title="Switch Persona / Sign Out" onClick={() => void logout()}>
+            <LogOut size={15} /> <span className="logout-label">Sign Out</span>
           </button>
         </div>
       </aside>
@@ -738,12 +908,21 @@ export default function App() {
             {nav === "tasks" && "Task Execution & Four-Eyes Approvals"}
             {nav === "audit" && "Immutable Hash-Chained Audit Log"}
             {nav === "catalog" && "Catalog, Form, Workflow & Routing Admin"}
+            {nav === "documents" && "Document Governance, Types & File Formats"}
             {nav === "org" && "Organization, Teams, Queues, Roles & Delegations"}
             {nav === "detail" && workspace && `${workspace.request.requestNumber} — ${workspace.request.title}`}
           </h1>
           <div className="row">
-            <button type="button" className="badge badge-info" style={{ border: "none", cursor: "pointer" }} onClick={() => void openNotifications()}>
-              <Bell size={12} /> {notifCount} unread
+            <button
+              type="button"
+              className="topbar-btn topbar-btn-icon"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+            <button type="button" className="topbar-btn" onClick={() => void openNotifications()}>
+              <Bell size={13} /> {notifCount} unread
             </button>
             <span className="badge">{session.queues.length} queues</span>
           </div>
@@ -758,100 +937,161 @@ export default function App() {
           )}
 
           {nav === "workbench" && (
-            <div className="card">
-              <div className="row-between" style={{ marginBottom: 10 }}>
-                <div className="tabs" style={{ marginBottom: 0 }}>
-                  {[
-                    ["my_queues", "My Queues"],
-                    ["my_assigned", "Assigned To Me"],
-                    ["team_unassigned", "Unassigned"],
-                    ["awaiting_client", "Awaiting Client"],
-                    ["awaiting_verification", "Awaiting Verification"],
-                    ["pending_acceptance", "Pending Acceptance"],
-                    ["submitted_by_me", "Submitted By Me"],
-                  ].map(([k, lbl]) => (
-                    <button key={k} className={`tab ${wbView === k ? "active" : ""}`} onClick={() => void goWorkbench(k, wbSearch, "push")}>{lbl}</button>
-                  ))}
-                </div>
-                <form className="row" onSubmit={(e) => { e.preventDefault(); void goWorkbench(wbView, wbSearch, "push"); }}>
-                  <div className="combobox-input-wrap">
-                    <Search size={13} className="combobox-icon" />
-                    <input className="input input-sm" style={{ paddingLeft: 26, width: 230 }} placeholder="Search case #, trade, account…" value={wbSearch} onChange={(e) => setWbSearch(e.target.value)} />
+            <>
+              <div className="kpi-grid">
+                <button type="button" className={`kpi-card ${wbPriorityFilter === "ALL" ? "active" : ""}`} onClick={() => setWbPriorityFilter("ALL")}>
+                  <div>
+                    <div className="kpi-label">Visible Cases</div>
+                    <div className="kpi-value">{requests.length}</div>
+                    <div className="kpi-sub">Current queue scope</div>
                   </div>
-                  <button type="submit" className="btn btn-ghost btn-sm">Filter</button>
-                </form>
+                  <span className="kpi-icon kpi-icon-blue"><Inbox size={18} /></span>
+                </button>
+                <button type="button" className={`kpi-card ${wbPriorityFilter === "CRITICAL" ? "active" : ""}`} onClick={() => setWbPriorityFilter(wbPriorityFilter === "CRITICAL" ? "ALL" : "CRITICAL")}>
+                  <div>
+                    <div className="kpi-label">Critical Priority</div>
+                    <div className="kpi-value">{criticalCount}</div>
+                    <div className="kpi-sub">Immediate attention</div>
+                  </div>
+                  <span className="kpi-icon kpi-icon-red"><Flame size={18} /></span>
+                </button>
+                <button type="button" className={`kpi-card ${wbView === "awaiting_client" ? "active" : ""}`} onClick={() => void goWorkbench("awaiting_client", wbSearch, "push")}>
+                  <div>
+                    <div className="kpi-label">Awaiting Client</div>
+                    <div className="kpi-value">{awaitingClientCount}</div>
+                    <div className="kpi-sub">External intake pending</div>
+                  </div>
+                  <span className="kpi-icon kpi-icon-amber"><Clock size={18} /></span>
+                </button>
+                <button type="button" className={`kpi-card ${wbPriorityFilter === "PING_PONG" ? "active" : ""}`} onClick={() => setWbPriorityFilter(wbPriorityFilter === "PING_PONG" ? "ALL" : "PING_PONG")}>
+                  <div>
+                    <div className="kpi-label">Ping-Pong Alerts</div>
+                    <div className="kpi-value">{pingPongCount}</div>
+                    <div className="kpi-sub">Repeated reassignments</div>
+                  </div>
+                  <span className="kpi-icon kpi-icon-amber"><ArrowLeftRight size={18} /></span>
+                </button>
               </div>
-              {selectedIds.length > 0 && canInternal && (
-                <div className="banner banner-info row-between">
-                  <span><strong>{selectedIds.length}</strong> selected</span>
-                  <div className="row">
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => void doBulkClaim()}>Bulk Claim</button>
-                    {canReassign && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={async () => {
-                          const qres = await apiFetch<{ items: any[] }>("/admin/org/queues");
-                          setWorkspace((w: any) => w ?? { queues: qres.items });
-                          setReassignForm((f) => ({ ...f, targetQueueId: qres.items[0]?.id ?? "" }));
-                          setBulkReassignMode(true);
-                          setShowReassign(true);
-                        }}
-                      >
-                        <ArrowLeftRight size={13} /> Bulk Reassign
-                      </button>
-                    )}
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedIds([])}>Clear</button>
+
+              <div className="card">
+                <div className="toolbar-row">
+                  <div className="tabs" style={{ marginBottom: 0 }}>
+                    {[
+                      ["my_queues", "My Queues"],
+                      ["my_assigned", "Assigned To Me"],
+                      ["team_unassigned", "Unassigned"],
+                      ["awaiting_client", "Awaiting Client"],
+                      ["awaiting_verification", "Awaiting Verification"],
+                      ["pending_acceptance", "Pending Acceptance"],
+                      ["submitted_by_me", "Submitted By Me"],
+                    ].map(([k, lbl]) => (
+                      <button key={k} className={`tab ${wbView === k ? "active" : ""}`} onClick={() => void goWorkbench(k, wbSearch, "push")}>{lbl}</button>
+                    ))}
                   </div>
+                  <form className="row" onSubmit={(e) => { e.preventDefault(); void goWorkbench(wbView, wbSearch, "push"); }}>
+                    <div className="combobox-input-wrap">
+                      <Search size={13} className="combobox-icon" />
+                      <input className="input input-sm" style={{ paddingLeft: 28, width: 240 }} placeholder="Search case #, trade, account…" value={wbSearch} onChange={(e) => setWbSearch(e.target.value)} />
+                    </div>
+                    <button type="submit" className="btn btn-ghost btn-sm">Filter</button>
+                  </form>
                 </div>
-              )}
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 32 }}>
-                        <input
-                          type="checkbox"
-                          checked={requests.length > 0 && selectedIds.length === requests.length}
-                          onChange={(e) => setSelectedIds(e.target.checked ? requests.map((r) => r.id) : [])}
-                        />
-                      </th>
-                      <th>Case #</th><th>Type</th><th>Title</th><th>Account</th><th>Status</th><th>Priority</th>
-                      <th>Queue</th><th>Trade / ISIN</th><th>SLA Due</th><th>Reassigns</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {requests.length === 0 && (
-                      <tr><td colSpan={11} className="muted center" style={{ padding: 24 }}>No requests in this entitled view yet. Create an SSI Update or Settlement Fail to get started.</td></tr>
-                    )}
-                    {requests.map((r) => (
-                      <tr key={r.id} className="clickable" onClick={() => void loadWorkspace(r.id, "push")}>
-                        <td onClick={(e) => e.stopPropagation()}>
+                <div className="filter-pills" style={{ marginBottom: 12 }}>
+                  {[
+                    ["ALL", "All"],
+                    ["CRITICAL", "Critical"],
+                    ["HIGH", "High"],
+                    ["MEDIUM", "Medium"],
+                    ["LOW", "Low"],
+                    ["PING_PONG", "Ping-Pong"],
+                  ].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`pill-btn ${wbPriorityFilter === k ? "active" : ""}`}
+                      onClick={() => setWbPriorityFilter(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                  {wbPriorityFilter !== "ALL" && (
+                    <span className="muted" style={{ fontSize: 11.5, marginLeft: 4 }}>
+                      Showing {filteredRequests.length} of {requests.length}
+                    </span>
+                  )}
+                </div>
+                {selectedIds.length > 0 && canInternal && (
+                  <div className="banner banner-info row-between">
+                    <span><strong>{selectedIds.length}</strong> selected</span>
+                    <div className="row">
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => void doBulkClaim()}>Bulk Claim</button>
+                      {canReassign && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={async () => {
+                            const qres = await apiFetch<{ items: any[] }>("/admin/org/queues");
+                            setWorkspace((w: any) => w ?? { queues: qres.items });
+                            setReassignForm((f) => ({ ...f, targetQueueId: qres.items[0]?.id ?? "" }));
+                            setBulkReassignMode(true);
+                            setShowReassign(true);
+                          }}
+                        >
+                          <ArrowLeftRight size={13} /> Bulk Reassign
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedIds([])}>Clear</button>
+                    </div>
+                  </div>
+                )}
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 32 }}>
                           <input
                             type="checkbox"
-                            checked={selectedIds.includes(r.id)}
-                            onChange={(e) => setSelectedIds((prev) => e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id))}
+                            checked={filteredRequests.length > 0 && selectedIds.length === filteredRequests.length}
+                            onChange={(e) => setSelectedIds(e.target.checked ? filteredRequests.map((r) => r.id) : [])}
                           />
-                        </td>
-                        <td className="mono">{r.requestNumber}</td>
-                        <td><span className="badge">{r.requestTypeCode}</span></td>
-                        <td>{r.title} {r.pingPongAlert && <span className="badge badge-err">Ping-Pong</span>}</td>
-                        <td>
-                          <div className="mono">{r.accountCode || "—"}</div>
-                          {r.counterpartyId && <div className="muted" style={{ fontSize: 10.5 }}>{r.counterpartyId}</div>}
-                        </td>
-                        <td><span className={`badge ${r.status === "RESOLVED" ? "badge-ok" : r.status === "AWAITING_CLIENT" ? "badge-warn" : "badge-info"}`}>{r.status}</span></td>
-                        <td><span className={`badge ${r.priority === "CRITICAL" ? "badge-err" : ""}`}>{r.priority}</span></td>
-                        <td className="mono">{r.ownerQueueCode}</td>
-                        <td className="mono">{r.tradeId || r.isin || "—"}</td>
-                        <td>{r.slaDueAt ? new Date(r.slaDueAt).toLocaleString() : "—"}</td>
-                        <td>{r.reassignmentCount}</td>
+                        </th>
+                        <th>Case #</th><th>Type</th><th>Title</th><th>Account</th><th>Status</th><th>Priority</th>
+                        <th>Queue</th><th>Trade / ISIN</th><th>SLA Due</th><th>Reassigns</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {filteredRequests.length === 0 && (
+                        <tr><td colSpan={11} className="muted center" style={{ padding: 28 }}>No requests match this view/filter. Create an SSI Update or Settlement Fail to get started.</td></tr>
+                      )}
+                      {filteredRequests.map((r) => (
+                        <tr key={r.id} className="clickable" onClick={() => void loadWorkspace(r.id, "push")}>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.includes(r.id)}
+                              onChange={(e) => setSelectedIds((prev) => e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id))}
+                            />
+                          </td>
+                          <td className="mono">{r.requestNumber}</td>
+                          <td><span className="badge">{r.requestTypeCode}</span></td>
+                          <td><strong style={{ color: "var(--text)" }}>{r.title}</strong> {r.pingPongAlert && <span className="badge badge-err">Ping-Pong</span>}</td>
+                          <td>
+                            <div className="mono">{r.accountCode || "—"}</div>
+                            {r.counterpartyId && <div className="muted" style={{ fontSize: 10.5 }}>{r.counterpartyId}</div>}
+                          </td>
+                          <td><span className={`badge ${r.status === "RESOLVED" ? "badge-ok" : r.status === "AWAITING_CLIENT" ? "badge-warn" : "badge-info"}`}>{r.status}</span></td>
+                          <td><span className={`badge ${r.priority === "CRITICAL" ? "badge-err" : r.priority === "HIGH" ? "badge-warn" : ""}`}>{r.priority}</span></td>
+                          <td className="mono">{r.ownerQueueCode}</td>
+                          <td className="mono">{r.tradeId || r.isin || "—"}</td>
+                          <td>{r.slaDueAt ? new Date(r.slaDueAt).toLocaleString() : "—"}</td>
+                          <td>{r.reassignmentCount}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           {nav === "new" && !intakeBundle && (
@@ -942,12 +1182,12 @@ export default function App() {
                     </>
                   )}
                   {canInternal && (
-                    <button className="btn btn-ghost btn-sm" onClick={() => apiFetch(`/requests/${workspace.request.id}/claim`, { method: "POST" }).then(() => loadWorkspace(workspace.request.id)).catch((e) => flash("err", e.message))}>
+                    <button className="btn btn-ghost btn-sm" onClick={() => apiFetch(`/requests/${encodeURIComponent(workspace.request.id)}/claim`, { method: "POST" }).then(() => loadWorkspace(workspace.request.id)).catch((e) => flash("err", e.message))}>
                       Claim
                     </button>
                   )}
                   {workspace.request.acceptanceStatus === "PENDING_ACCEPTANCE" && canInternal && (
-                    <button className="btn btn-primary btn-sm" onClick={() => apiFetch(`/requests/${workspace.request.id}/accept-handoff`, { method: "POST" }).then(() => loadWorkspace(workspace.request.id)).catch((e) => flash("err", e.message))}>
+                    <button className="btn btn-primary btn-sm" onClick={() => apiFetch(`/requests/${encodeURIComponent(workspace.request.id)}/accept-handoff`, { method: "POST" }).then(() => loadWorkspace(workspace.request.id)).catch((e) => flash("err", e.message))}>
                       Accept Handoff
                     </button>
                   )}
@@ -996,10 +1236,10 @@ export default function App() {
                         </button>
                       )}
                     </div>
-                    {createdLinkUrl && (
+                    {createdLinkUrl && safeHttpUrl(createdLinkUrl) && (
                       <div className="banner banner-info">
                         <strong>One-time link (copied/shown once):</strong>{" "}
-                        <a href={createdLinkUrl} target="_blank" rel="noreferrer" className="mono">{createdLinkUrl}</a>
+                        <a href={safeHttpUrl(createdLinkUrl)!} target="_blank" rel="noopener noreferrer" className="mono">{createdLinkUrl}</a>
                       </div>
                     )}
                     <div className="row" style={{ marginBottom: 12 }}>
@@ -1215,11 +1455,15 @@ export default function App() {
           )}
 
           {nav === "catalog" && canCatalogAdmin && (
-            <CatalogAdminPage canAuthor={canAuthorCatalog} canManageRouting={canManageRouting} canManageDocTypes={canManageDocTypes} flash={flash} />
+            <CatalogAdminPage canAuthor={canAuthorCatalog} canManageRouting={canManageRouting} canManageDocTypes={canManageDocTypes} flash={flash} theme={theme} />
+          )}
+
+          {nav === "documents" && canDocumentAdmin && (
+            <DocumentAdminPage flash={flash} theme={theme} syncUrl={true} />
           )}
 
           {nav === "org" && canOrgAdmin && (
-            <OrgAdminPage flash={flash} />
+            <OrgAdminPage flash={flash} theme={theme} />
           )}
 
           {nav === "audit" && (

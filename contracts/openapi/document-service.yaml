@@ -206,24 +206,25 @@ paths:
       responses:
         "200": { description: Revoked }
 
-  /public-upload/{token}:
+  /public-upload:
     get:
       tags: [Documents]
-      summary: Inspect minimal non-sensitive prompt for a one-time client upload token (no SSO cookie)
+      summary: Inspect minimal non-sensitive prompt for a one-time client upload token via X-Upload-Token header (no SSO cookie)
       security: []
       parameters:
-        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: X-Upload-Token, in: header, required: true, schema: { type: string, minLength: 16, maxLength: 128 } }
       responses:
         "200":
           description: Minimal prompt (reference number, requested document labels, size/MIME limits)
+        "400": { description: Missing or invalid X-Upload-Token header }
         "410": { description: "Link expired, consumed, or revoked" }
-  /public-upload/{token}/intent:
+  /public-upload/intent:
     post:
       tags: [Documents]
-      summary: Request pre-signed S3/MinIO PUT URL scoped to the capability token
+      summary: Request pre-signed S3/MinIO POST form scoped to the capability token
       security: []
       parameters:
-        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: X-Upload-Token, in: header, required: true, schema: { type: string, minLength: 16, maxLength: 128 } }
       requestBody:
         required: true
         content:
@@ -235,18 +236,20 @@ paths:
                 documentType: { type: string }
                 fileName: { type: string }
                 contentType: { type: string }
-                sizeBytes: { type: integer, maximum: 52428800 }
+                sizeBytes: { type: integer, minimum: 1, maximum: 52428800 }
                 sha256Hex: { type: string, pattern: "^[a-f0-9]{64}$" }
       responses:
-        "201": { description: Pre-signed upload URL }
+        "201": { description: Pre-signed upload form }
+        "400": { description: Missing or invalid X-Upload-Token header }
         "410": { description: "Link expired, consumed, or revoked" }
-  /public-upload/{token}/complete:
+        "429": { description: Too many pending upload intents }
+  /public-upload/complete:
     post:
       tags: [Documents]
-      summary: Complete external upload, atomically increment/consume link, trigger AV scan & Temporal signal
+      summary: Complete external upload, atomically reserve slot before finalizing document, and trigger AV scan
       security: []
       parameters:
-        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: X-Upload-Token, in: header, required: true, schema: { type: string, minLength: 16, maxLength: 128 } }
       requestBody:
         required: true
         content:
@@ -258,6 +261,7 @@ paths:
                 documentId: { type: string, format: uuid }
       responses:
         "200": { description: Upload accepted for scanning }
+        "400": { description: Missing or invalid X-Upload-Token header }
         "410": { description: "Link expired, consumed, or revoked" }
 components:
   securitySchemes:

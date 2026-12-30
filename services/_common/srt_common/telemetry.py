@@ -331,7 +331,7 @@ def record_rmq_message(consumer: str, routing_key: str, outcome: str, duration_s
 
 
 def _esc(val: str) -> str:
-    return val.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return val.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace('"', '\\"')
 
 
 def render_prometheus_metrics() -> str:

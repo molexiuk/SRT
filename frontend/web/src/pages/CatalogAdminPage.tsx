@@ -24,7 +24,7 @@ import { FormBuilderStudio } from "../components/catalog-admin/FormBuilderStudio
 import { WorkflowBuilderStudio } from "../components/catalog-admin/WorkflowBuilderStudio";
 import { DynamicFormRenderer } from "../components/dynamic-form/DynamicFormRenderer";
 import { FormSchema } from "../components/dynamic-form/astEval";
-import { FileFormatPolicy, formatMimeLabels } from "../utils/fileTypes";
+import { DocumentAdminPage } from "./DocumentAdminPage";
 
 type AdminTab = "types" | "forms" | "workflows" | "routing" | "docs" | "calendars";
 
@@ -33,6 +33,7 @@ interface Props {
   canManageRouting: boolean;
   canManageDocTypes?: boolean;
   flash: (kind: "ok" | "err" | "warn", msg: string) => void;
+  theme?: "light" | "dark";
 }
 
 const AST_OPS = ["eq", "neq", "in", "notIn", "gt", "gte", "lt", "lte", "isEmpty", "notEmpty", "matches"];
@@ -109,7 +110,7 @@ function readCatalogUrl(): { tab: AdminTab; typeCode: string; versionId: string 
   };
 }
 
-export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocTypes = false, flash }: Props) {
+export function CatalogAdminPage({ canAuthor, canManageRouting, flash, theme = "light" }: Props) {
   const initUrl = useMemo(() => readCatalogUrl(), []);
   const pendingVerRef = useRef<string>(initUrl.versionId);
   const [tab, setTab] = useState<AdminTab>(initUrl.tab);
@@ -117,7 +118,6 @@ export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocType
   const [queues, setQueues] = useState<any[]>([]);
   const [slaPolicies, setSlaPolicies] = useState<any[]>([]);
   const [documentTypes, setDocumentTypes] = useState<any[]>([]);
-  const [fileFormats, setFileFormats] = useState<FileFormatPolicy[]>([]);
   const [legalEntities, setLegalEntities] = useState<{ value: string; label: string }[]>([]);
   const [sensitivityTiers, setSensitivityTiers] = useState<{ value: string; label: string }[]>([]);
   const [calendars, setCalendars] = useState<any[]>([]);
@@ -204,44 +204,18 @@ export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocType
     },
   });
 
-  // Document Types modal (owned by document-service)
-  const [showDocModal, setShowDocModal] = useState(false);
-  const [editingDocCode, setEditingDocCode] = useState<string | null>(null);
-  const [docForm, setDocForm] = useState<any>({
-    code: "",
-    label: "",
-    description: "",
-    category: "GENERAL",
-    allowedMimeTypes: ["application/pdf", "image/png", "image/jpeg"],
-    maxSizeMb: 20,
-    defaultRetentionDays: 2555,
-    defaultSensitivityTier: "CONFIDENTIAL",
-    verificationChecklist: [] as { checkKey: string; label: string }[],
-    active: true,
-  });
-  const [showFmtModal, setShowFmtModal] = useState(false);
-  const [fmtForm, setFmtForm] = useState({
-    mimeType: "",
-    label: "",
-    category: "OFFICE",
-    extensions: "",
-    validatorKind: "TEXT",
-    maxSizeMb: 50,
-  });
-
   const selectedType = useMemo(
     () => requestTypes.find((r) => r.code === selectedTypeCode) ?? null,
     [requestTypes, selectedTypeCode]
   );
 
   const loadBase = useCallback(async () => {
-    const [rtRes, qRes, slaRes, leRes, dtRes, fmtRes, sensRes, calRes, rcRes] = await Promise.all([
+    const [rtRes, qRes, slaRes, leRes, dtRes, sensRes, calRes, rcRes] = await Promise.all([
       apiFetch<{ items: any[] }>("/admin/catalog/request-types?activeOnly=false"),
       apiFetch<{ items: any[] }>("/admin/org/queues"),
       apiFetch<{ items: any[] }>("/admin/catalog/sla-policies"),
       apiFetch<{ items: any[] }>("/catalog/lookups/legal_entities"),
       apiFetch<{ items: any[] }>("/document-types?activeOnly=false"),
-      apiFetch<{ items: FileFormatPolicy[] }>("/file-formats?enabledOnly=false"),
       apiFetch<{ items: { value: string; label: string }[] }>("/catalog/lookups/sensitivity_tiers?limit=50").catch(() => ({ items: [] })),
       apiFetch<{ items: any[] }>("/admin/catalog/business-calendars?includeInactive=true").catch(() => ({ items: [] })),
       apiFetch<{ items: any[] }>("/admin/requests/reassignment-reason-codes?includeInactive=true").catch(() => ({ items: [] })),
@@ -251,7 +225,6 @@ export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocType
     setSlaPolicies(slaRes.items);
     setLegalEntities(leRes.items);
     setDocumentTypes(dtRes.items);
-    setFileFormats(fmtRes.items);
     setSensitivityTiers(sensRes.items ?? []);
     setCalendars(calRes.items ?? []);
     setReasonCodes(rcRes.items ?? []);
@@ -693,112 +666,6 @@ export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocType
         flash("ok", `Created SLA policy ${slaForm.code}.`);
       }
       setShowSlaModal(false);
-      await loadBase();
-    } catch (err: any) {
-      flash("err", err.message);
-    }
-  };
-
-  const openDocModal = (dt?: any) => {
-    if (dt) {
-      setEditingDocCode(dt.code);
-      setDocForm({
-        code: dt.code,
-        label: dt.label,
-        description: dt.description ?? "",
-        category: dt.category ?? "GENERAL",
-        allowedMimeTypes: [...(dt.allowedMimeTypes ?? [])],
-        maxSizeMb: Math.max(1, Math.round((dt.maxSizeBytes ?? 20971520) / (1024 * 1024))),
-        defaultRetentionDays: dt.defaultRetentionDays ?? 2555,
-        defaultSensitivityTier: dt.defaultSensitivityTier ?? "CONFIDENTIAL",
-        verificationChecklist: structuredClone(dt.verificationChecklist ?? []),
-        active: Boolean(dt.active),
-      });
-    } else {
-      setEditingDocCode(null);
-      setDocForm({
-        code: "",
-        label: "",
-        description: "",
-        category: "GENERAL",
-        allowedMimeTypes: fileFormats.filter((f) => f.enabled).map((f) => f.mimeType),
-        maxSizeMb: 20,
-        defaultRetentionDays: 2555,
-        defaultSensitivityTier: "CONFIDENTIAL",
-        verificationChecklist: [],
-        active: true,
-      });
-    }
-    setShowDocModal(true);
-  };
-
-  const saveDocType = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const payload = {
-      code: docForm.code,
-      label: docForm.label,
-      description: docForm.description,
-      category: docForm.category,
-      allowedMimeTypes: docForm.allowedMimeTypes,
-      maxSizeBytes: Number(docForm.maxSizeMb) * 1024 * 1024,
-      defaultRetentionDays: Number(docForm.defaultRetentionDays),
-      defaultSensitivityTier: docForm.defaultSensitivityTier,
-      verificationChecklist: docForm.verificationChecklist.filter((c: any) => c.checkKey?.trim() && c.label?.trim()),
-      active: docForm.active,
-    };
-    try {
-      if (editingDocCode) {
-        await apiFetch(`/document-types/${encodeURIComponent(editingDocCode)}`, { method: "PATCH", body: JSON.stringify(payload) });
-        flash("ok", `Updated document type ${editingDocCode}.`);
-      } else {
-        await apiFetch("/document-types", { method: "POST", body: JSON.stringify(payload) });
-        flash("ok", `Created document type ${docForm.code.toUpperCase()}.`);
-      }
-      setShowDocModal(false);
-      await loadBase();
-    } catch (err: any) {
-      flash("err", err.message);
-    }
-  };
-
-  const toggleDocTypeActive = async (dt: any) => {
-    try {
-      await apiFetch(`/document-types/${encodeURIComponent(dt.code)}`, { method: "PATCH", body: JSON.stringify({ active: !dt.active }) });
-      flash("ok", `${dt.code} ${dt.active ? "deactivated" : "activated"}.`);
-      await loadBase();
-    } catch (err: any) {
-      flash("err", err.message);
-    }
-  };
-
-  const toggleFileFormat = async (fmt: FileFormatPolicy) => {
-    try {
-      await apiFetch(`/file-formats/${fmt.mimeType}`, { method: "PATCH", body: JSON.stringify({ enabled: !fmt.enabled }) });
-      flash("ok", `${fmt.label} (${fmt.mimeType}) ${fmt.enabled ? "disabled" : "enabled"}.`);
-      await loadBase();
-    } catch (err: any) {
-      flash("err", err.message);
-    }
-  };
-
-  const saveNewFileFormat = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch("/file-formats", {
-        method: "POST",
-        body: JSON.stringify({
-          mimeType: fmtForm.mimeType.trim().toLowerCase(),
-          label: fmtForm.label.trim().toUpperCase(),
-          category: fmtForm.category,
-          extensions: fmtForm.extensions.split(",").map((s) => s.trim().toLowerCase().replace(/^\./, "")).filter(Boolean),
-          validatorKind: fmtForm.validatorKind,
-          maxSizeBytes: Number(fmtForm.maxSizeMb) * 1024 * 1024,
-          enabled: true,
-        }),
-      });
-      setShowFmtModal(false);
-      setFmtForm({ mimeType: "", label: "", category: "OFFICE", extensions: "", validatorKind: "TEXT", maxSizeMb: 50 });
-      flash("ok", "File format policy added to document-service.");
       await loadBase();
     } catch (err: any) {
       flash("err", err.message);
@@ -1427,264 +1294,15 @@ export function CatalogAdminPage({ canAuthor, canManageRouting, canManageDocType
       )}
 
       {/* ------------------------------------------------------------------ */}
-      {/* TAB 5: DOCUMENT TYPES REGISTRY (owned by document-service)         */}
+      {/* TAB 5: DOCUMENT GOVERNANCE (embedded <srt-document-admin> WC)      */}
       {/* ------------------------------------------------------------------ */}
       {tab === "docs" && (
-        <>
-          <div className="card">
-            <div className="row-between" style={{ marginBottom: 12 }}>
-              <div>
-                <h4 className="section-title" style={{ margin: 0 }}>Document Types Registry</h4>
-                <div className="muted" style={{ fontSize: 12 }}>Canonical types owned by <code>document-service</code> — enforces MIME types, max file size, retention, sensitivity, and default verification checklists.</div>
-              </div>
-              {canManageDocTypes && (
-                <button className="btn btn-primary btn-sm" onClick={() => openDocModal()}>
-                  <Plus size={14} /> New Document Type
-                </button>
-              )}
-            </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Code</th><th>Label</th><th>Category</th><th>Allowed Types</th><th>Max Size</th><th>Retention</th><th>Sensitivity</th><th>Checklist</th><th>Status</th><th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {documentTypes.map((dt) => (
-                    <tr key={dt.code}>
-                      <td className="mono" style={{ fontWeight: 600 }}>{dt.code}</td>
-                      <td>
-                        <div>{dt.label}</div>
-                        {dt.description && <div className="muted" style={{ fontSize: 11 }}>{dt.description}</div>}
-                      </td>
-                      <td><span className="badge">{dt.category}</span></td>
-                      <td style={{ fontSize: 11 }}>
-                        {formatMimeLabels(dt.allowedMimeTypes ?? [], fileFormats)}
-                      </td>
-                      <td className="mono">{Math.round((dt.maxSizeBytes ?? 0) / (1024 * 1024))} MB</td>
-                      <td className="mono">{dt.defaultRetentionDays}d</td>
-                      <td><span className={`badge ${dt.defaultSensitivityTier === "PII_SENSITIVE" ? "badge-warn" : ""}`}>{dt.defaultSensitivityTier}</span></td>
-                      <td className="mono">{(dt.verificationChecklist ?? []).length}</td>
-                      <td><span className={`badge ${dt.active ? "badge-ok" : "badge-err"}`}>{dt.active ? "Active" : "Inactive"}</span></td>
-                      <td>
-                        {canManageDocTypes && (
-                          <div className="row" style={{ gap: 4 }}>
-                            <button className="btn btn-ghost btn-sm" onClick={() => openDocModal(dt)}><Edit3 size={12} /></button>
-                            <button className="btn btn-ghost btn-sm" onClick={() => void toggleDocTypeActive(dt)}>{dt.active ? "Disable" : "Enable"}</button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="row-between" style={{ marginBottom: 12 }}>
-              <div>
-                <h4 className="section-title" style={{ margin: 0 }}>Global Allowed File Formats ({fileFormats.filter((f) => f.enabled).length} enabled)</h4>
-                <div className="muted" style={{ fontSize: 12 }}>Centralized upload policy in <code>document-service</code> — drives MIME normalization, magic-byte inspection, and all frontend file pickers.</div>
-              </div>
-              {canManageDocTypes && (
-                <button className="btn btn-ghost btn-sm" onClick={() => setShowFmtModal(true)}>
-                  <Plus size={14} /> Add File Format
-                </button>
-              )}
-            </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr><th>Label</th><th>MIME Type</th><th>Category</th><th>Extensions</th><th>Validator</th><th>Max Size</th><th>Status</th><th>Action</th></tr>
-                </thead>
-                <tbody>
-                  {fileFormats.map((f) => (
-                    <tr key={f.mimeType}>
-                      <td><strong>{f.label}</strong></td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>{f.mimeType}</td>
-                      <td><span className="badge">{f.category}</span></td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>{(f.extensions ?? []).map((e) => `.${e}`).join(", ")}</td>
-                      <td><span className="badge badge-info">{f.validatorKind}</span></td>
-                      <td className="mono">{Math.round((f.maxSizeBytes ?? 0) / (1024 * 1024))} MB</td>
-                      <td><span className={`badge ${f.enabled ? "badge-ok" : "badge-err"}`}>{f.enabled ? "Enabled" : "Disabled"}</span></td>
-                      <td>
-                        {canManageDocTypes && (
-                          <button className="btn btn-ghost btn-sm" onClick={() => void toggleFileFormat(f)}>{f.enabled ? "Disable" : "Enable"}</button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      )}
-
-      {/* Create / Edit Document Type Modal */}
-      {showDocModal && (
-        <div className="modal-backdrop">
-          <div className="modal" style={{ maxWidth: 620 }}>
-            <h3 style={{ marginTop: 0 }}>{editingDocCode ? `Edit Document Type ${editingDocCode}` : "New Document Type"}</h3>
-            <form onSubmit={saveDocType}>
-              {!editingDocCode && (
-                <div className="field" style={{ marginBottom: 10 }}>
-                  <label className="field-label">Code (UPPER_SNAKE_CASE) <span className="req">*</span></label>
-                  <input className="input mono" required pattern="^[A-Z0-9_]{2,64}$" placeholder="POWER_OF_ATTORNEY" value={docForm.code} onChange={(e) => setDocForm({ ...docForm, code: e.target.value.toUpperCase() })} />
-                </div>
-              )}
-              <div className="form-grid cols-2" style={{ marginBottom: 10 }}>
-                <div className="field">
-                  <label className="field-label">Label <span className="req">*</span></label>
-                  <input className="input" required value={docForm.label} onChange={(e) => setDocForm({ ...docForm, label: e.target.value })} />
-                </div>
-                <div className="field">
-                  <label className="field-label">Category</label>
-                  <input className="input mono" value={docForm.category} onChange={(e) => setDocForm({ ...docForm, category: e.target.value.toUpperCase() })} />
-                </div>
-              </div>
-              <div className="field" style={{ marginBottom: 10 }}>
-                <label className="field-label">Description</label>
-                <textarea className="input" rows={2} value={docForm.description} onChange={(e) => setDocForm({ ...docForm, description: e.target.value })} />
-              </div>
-              <div className="form-grid cols-3" style={{ marginBottom: 10 }}>
-                <div className="field">
-                  <label className="field-label">Max Size (MB)</label>
-                  <input className="input" type="number" min={1} max={50} value={docForm.maxSizeMb} onChange={(e) => setDocForm({ ...docForm, maxSizeMb: Number(e.target.value) })} />
-                </div>
-                <div className="field">
-                  <label className="field-label">Retention (days)</label>
-                  <input className="input" type="number" min={1} max={36500} value={docForm.defaultRetentionDays} onChange={(e) => setDocForm({ ...docForm, defaultRetentionDays: Number(e.target.value) })} />
-                </div>
-                <div className="field">
-                  <label className="field-label">Sensitivity</label>
-                  <select className="input" value={docForm.defaultSensitivityTier} onChange={(e) => setDocForm({ ...docForm, defaultSensitivityTier: e.target.value })}>
-                    {sensitivityTiers.map((t) => <option key={t.value} value={t.value}>{t.value} — {t.label}</option>)}
-                    {!sensitivityTiers.some((t) => t.value === docForm.defaultSensitivityTier) && (
-                      <option value={docForm.defaultSensitivityTier}>{docForm.defaultSensitivityTier}</option>
-                    )}
-                  </select>
-                </div>
-              </div>
-              <div className="field" style={{ marginBottom: 10 }}>
-                <div className="row-between" style={{ marginBottom: 4 }}>
-                  <label className="field-label" style={{ margin: 0 }}>Allowed File Types</label>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setDocForm({ ...docForm, allowedMimeTypes: fileFormats.filter((f) => f.enabled).map((f) => f.mimeType) })}
-                  >
-                    Select All
-                  </button>
-                </div>
-                <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
-                  {fileFormats.filter((f) => f.enabled || docForm.allowedMimeTypes.includes(f.mimeType)).map((m) => {
-                    const checked = docForm.allowedMimeTypes.includes(m.mimeType);
-                    return (
-                      <label key={m.mimeType} className="row" style={{ fontSize: 12 }} title={m.mimeType}>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => setDocForm({
-                            ...docForm,
-                            allowedMimeTypes: checked
-                              ? docForm.allowedMimeTypes.filter((x: string) => x !== m.mimeType)
-                              : [...docForm.allowedMimeTypes, m.mimeType],
-                          })}
-                        />
-                        {m.label}
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-              <div className="field" style={{ marginBottom: 14 }}>
-                <div className="row-between" style={{ marginBottom: 4 }}>
-                  <label className="field-label" style={{ margin: 0 }}>Default Verification Checklist</label>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setDocForm({
-                      ...docForm,
-                      verificationChecklist: [...docForm.verificationChecklist, { checkKey: `check_${docForm.verificationChecklist.length + 1}`, label: "" }],
-                    })}
-                  >
-                    <Plus size={11} /> Add Check
-                  </button>
-                </div>
-                {docForm.verificationChecklist.map((c: any, idx: number) => (
-                  <div key={idx} className="row" style={{ gap: 6, marginBottom: 4 }}>
-                    <input className="input input-sm mono" style={{ maxWidth: 160 }} placeholder="check_key" value={c.checkKey} onChange={(e) => setDocForm({
-                      ...docForm,
-                      verificationChecklist: docForm.verificationChecklist.map((x: any, i: number) => (i === idx ? { ...x, checkKey: e.target.value } : x)),
-                    })} />
-                    <input className="input input-sm" placeholder="Verification instruction…" value={c.label} onChange={(e) => setDocForm({
-                      ...docForm,
-                      verificationChecklist: docForm.verificationChecklist.map((x: any, i: number) => (i === idx ? { ...x, label: e.target.value } : x)),
-                    })} />
-                    <button type="button" className="icon-btn" onClick={() => setDocForm({
-                      ...docForm,
-                      verificationChecklist: docForm.verificationChecklist.filter((_: any, i: number) => i !== idx),
-                    })}><Trash2 size={12} /></button>
-                  </div>
-                ))}
-              </div>
-              <div className="row" style={{ justifyContent: "flex-end" }}>
-                <button type="button" className="btn btn-ghost" onClick={() => setShowDocModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary">{editingDocCode ? "Save Changes" : "Create Document Type"}</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Add File Format Policy Modal */}
-      {showFmtModal && (
-        <div className="modal-backdrop">
-          <div className="modal">
-            <h3 style={{ marginTop: 0 }}>Add Allowed File Format</h3>
-            <form onSubmit={saveNewFileFormat}>
-              <div className="field" style={{ marginBottom: 10 }}>
-                <label className="field-label">MIME Type <span className="req">*</span></label>
-                <input className="input mono" required placeholder="application/vnd.ms-outlook" value={fmtForm.mimeType} onChange={(e) => setFmtForm({ ...fmtForm, mimeType: e.target.value })} />
-              </div>
-              <div className="form-grid cols-2" style={{ marginBottom: 10 }}>
-                <div className="field">
-                  <label className="field-label">Short Label <span className="req">*</span></label>
-                  <input className="input mono" required placeholder="MSG" value={fmtForm.label} onChange={(e) => setFmtForm({ ...fmtForm, label: e.target.value.toUpperCase() })} />
-                </div>
-                <div className="field">
-                  <label className="field-label">Category</label>
-                  <select className="input" value={fmtForm.category} onChange={(e) => setFmtForm({ ...fmtForm, category: e.target.value })}>
-                    {["DOCUMENT", "IMAGE", "TEXT", "OFFICE", "OPENDOCUMENT"].map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div className="form-grid cols-3" style={{ marginBottom: 14 }}>
-                <div className="field">
-                  <label className="field-label">Extensions</label>
-                  <input className="input mono" placeholder="msg, eml" value={fmtForm.extensions} onChange={(e) => setFmtForm({ ...fmtForm, extensions: e.target.value })} />
-                </div>
-                <div className="field">
-                  <label className="field-label">Magic-Byte Validator</label>
-                  <select className="input" value={fmtForm.validatorKind} onChange={(e) => setFmtForm({ ...fmtForm, validatorKind: e.target.value })}>
-                    {["PDF", "PNG", "JPEG", "ZIP", "OLE2", "RTF", "TEXT"].map((v) => <option key={v} value={v}>{v}</option>)}
-                  </select>
-                </div>
-                <div className="field">
-                  <label className="field-label">Max Size (MB)</label>
-                  <input className="input" type="number" min={1} max={50} value={fmtForm.maxSizeMb} onChange={(e) => setFmtForm({ ...fmtForm, maxSizeMb: Number(e.target.value) })} />
-                </div>
-              </div>
-              <div className="row" style={{ justifyContent: "flex-end" }}>
-                <button type="button" className="btn btn-ghost" onClick={() => setShowFmtModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary">Save Format</button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <DocumentAdminPage
+          flash={flash}
+          theme={theme}
+          initialTab="types"
+          syncUrl={false}
+        />
       )}
 
       {/* ------------------------------------------------------------------ */}

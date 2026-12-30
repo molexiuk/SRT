@@ -1,0 +1,82 @@
+openapi: 3.1.0
+info:
+  title: SRT Public Intake BFF API
+  version: 1.0.0
+  description: >
+    Standalone unauthenticated capability-token BFF for external client document
+    uploads. Shares no cookies, Redis sessions, or internal employee service routes
+    with bff-web.
+servers:
+  - url: http://localhost:8088
+components:
+  parameters:
+    UploadTokenHeader:
+      name: X-Upload-Token
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status: { type: string }
+        service: { type: string }
+paths:
+  /health/live:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+  /health/ready:
+    get:
+      summary: Readiness probe
+      responses:
+        "200":
+          description: Service is ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+  /api/v1/public-upload:
+    get:
+      tags: [PublicIntake]
+      summary: Public capability-token prompt for one-time client document upload
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/UploadTokenHeader" }
+      responses:
+        "200": { description: Minimal upload prompt }
+        "400": { description: Missing or invalid X-Upload-Token header }
+        "410": { description: "Expired, consumed, or revoked" }
+        "429": { description: Edge rate limit exceeded }
+  /api/v1/public-upload/intent:
+    post:
+      tags: [PublicIntake]
+      summary: Request pre-signed S3/MinIO POST upload form scoped to capability token
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/UploadTokenHeader" }
+      responses:
+        "201": { description: Upload intent returned }
+        "400": { description: Missing or invalid X-Upload-Token header }
+        "410": { description: "Expired, consumed, or revoked" }
+        "429": { description: Too many pending uploads or rate limit exceeded }
+  /api/v1/public-upload/complete:
+    post:
+      tags: [PublicIntake]
+      summary: Complete capability-scoped external upload and trigger malware scanning
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/UploadTokenHeader" }
+      responses:
+        "200": { description: Upload accepted for scanning }
+        "400": { description: Missing or invalid X-Upload-Token header }
+        "410": { description: "Expired, consumed, or revoked" }
+        "429": { description: Edge rate limit exceeded }

@@ -20,8 +20,24 @@ import redis.asyncio as aioredis
 
 TENANT_A = "00000000-0000-4000-9000-000000000001"
 TENANT_B = "00000000-0000-4000-9000-000000000099"
-PG_HOST = os.getenv("PG_HOST", "postgres")
+PG_HOST_OVERRIDE = os.getenv("PG_HOST")
 PG_PASS = os.getenv("PG_PASS", "dev_postgres_password")
+DB_HOSTS = {
+    "identity_db": "postgres-identity",
+    "entitlement_db": "postgres-entitlement",
+    "catalog_db": "postgres-catalog",
+    "request_db": "postgres-request",
+    "workflow_db": "postgres-workflow",
+    "document_db": "postgres-document",
+    "notification_db": "postgres-notification",
+    "audit_db": "postgres-audit",
+    "customer_db": "postgres-customer",
+    "product_db": "postgres-product",
+}
+
+
+def db_host(db: str) -> str:
+    return PG_HOST_OVERRIDE or DB_HOSTS.get(db, "postgres")
 
 URLS = {
     "identity": "http://identity-auth-service:8101",
@@ -48,6 +64,7 @@ TB_WF_ID = "00000000-0000-4000-9900-000000000007"
 TB_CUST_ID = "00000000-0000-4000-9900-000000000008"
 TB_ACCT_ID = "00000000-0000-4000-9900-000000000009"
 TB_PROD_ID = "00000000-0000-4000-9900-000000000010"
+TB_REQ_ID = "00000000-0000-4000-9900-000000000011"
 
 
 def assert_eq(actual, expected, msg):
@@ -61,7 +78,7 @@ def assert_true(cond, msg):
 
 
 async def pg_conn(db: str) -> asyncpg.Connection:
-    return await asyncpg.connect(host=PG_HOST, port=5432, user="postgres", password=PG_PASS, database=db)
+    return await asyncpg.connect(host=db_host(db), port=5432, user="postgres", password=PG_PASS, database=db)
 
 
 async def cleanup_tenant_b():
@@ -75,6 +92,7 @@ async def cleanup_tenant_b():
         ]:
             await c.execute(f"DELETE FROM {tbl} WHERE tenant_id = $1", TENANT_B)
         await c.execute("DELETE FROM outbox_events WHERE tenant_id = $1", TENANT_B)
+        await c.execute("DELETE FROM outbox_tenant_signals WHERE tenant_id = $1", TENANT_B)
         await c.execute("DELETE FROM inbox_processed_events WHERE tenant_id = $1", TENANT_B)
         await c.execute("DELETE FROM users WHERE id = $1 AND external_subject = 'svc_phase_c_test'", SVC_USER_ID)
         await c.execute("DELETE FROM tenants WHERE id = $1", TENANT_B)
@@ -82,12 +100,12 @@ async def cleanup_tenant_b():
         await c.close()
 
     for db, tables in [
-        ("catalog_db", ["routing_rules", "business_calendar_holidays", "business_calendars", "sla_policies", "workflow_template_versions", "form_schema_versions", "request_types", "outbox_events"]),
-        ("document_db", ["documents", "client_upload_links", "document_types", "allowed_file_formats", "outbox_events", "inbox_processed_events"]),
-        ("request_db", ["request_links", "request_comments", "request_assignment_history", "idempotency_keys", "service_requests", "reassignment_reason_codes", "outbox_events", "inbox_processed_events"]),
-        ("workflow_db", ["verified_doc_refs", "task_approvals", "task_dependencies", "task_instances", "workflow_instances", "outbox_events", "inbox_processed_events"]),
-        ("customer_db", ["customer_external_refs", "customer_contacts", "customer_accounts", "customers", "outbox_events", "inbox_processed_events"]),
-        ("product_db", ["products", "asset_classes", "outbox_events", "inbox_processed_events"]),
+        ("catalog_db", ["routing_rules", "business_calendar_holidays", "business_calendars", "sla_policies", "workflow_template_versions", "form_schema_versions", "request_types", "outbox_events", "outbox_tenant_signals"]),
+        ("document_db", ["documents", "client_upload_links", "resource_scope_projections", "object_cleanup_queue", "object_cleanup_signals", "document_types", "allowed_file_formats", "outbox_events", "outbox_tenant_signals", "inbox_processed_events"]),
+        ("request_db", ["request_links", "request_comments", "request_assignment_history", "idempotency_keys", "service_requests", "reassignment_reason_codes", "outbox_events", "outbox_tenant_signals", "inbox_processed_events"]),
+        ("workflow_db", ["verified_doc_refs", "task_approvals", "task_dependencies", "task_instances", "workflow_instances", "outbox_events", "outbox_tenant_signals", "inbox_processed_events"]),
+        ("customer_db", ["customer_external_refs", "customer_contacts", "customer_accounts", "customers", "outbox_events", "outbox_tenant_signals", "inbox_processed_events"]),
+        ("product_db", ["products", "asset_classes", "outbox_events", "outbox_tenant_signals", "inbox_processed_events"]),
         ("notification_db", ["notifications", "inbox_processed_events"]),
     ]:
         c = await pg_conn(db)
@@ -99,20 +117,26 @@ async def cleanup_tenant_b():
 
 
 async def check_alembic_versions():
-    expected_0004 = {
-        "entitlement_db", "catalog_db", "document_db", "request_db",
-        "product_db", "customer_db", "workflow_db", "notification_db", "audit_db",
+    expected = {
+        "entitlement_db": "0007_composite_tenant_fks",
+        "catalog_db": "0005_queue_rls_and_signals",
+        "document_db": "0008_object_cleanup_queue",
+        "request_db": "0005_queue_rls_and_signals",
+        "product_db": "0005_queue_rls_and_signals",
+        "customer_db": "0006_composite_tenant_fks",
+        "workflow_db": "0006_queue_rls_and_signals",
+        "notification_db": "0006_queue_rls_and_signals",
+        "audit_db": "0005_queue_rls_and_signals",
+        "identity_db": "0003_oauth_persistence",
     }
-    expected_0002 = {"identity_db"}
-    for db in sorted(expected_0004 | expected_0002):
+    for db, want in sorted(expected.items()):
         c = await pg_conn(db)
         try:
             ver = await c.fetchval("SELECT version_num FROM alembic_version LIMIT 1")
-            want = "0004_enable_rls" if db in expected_0004 else "0002_add_multi_tenancy"
             assert_eq(ver, want, f"{db} alembic_version")
         finally:
             await c.close()
-    print("[OK] Alembic versions verified (9 at 0004_enable_rls, 1 at 0002_add_multi_tenancy)")
+    print("[OK] Alembic versions verified (all 10 DBs at expected head)")
 
 
 async def seed_tenant_b():
@@ -217,6 +241,15 @@ async def seed_tenant_b():
             "INSERT INTO document_types (tenant_id, code, label, category, allowed_mime_types, max_size_bytes) VALUES ($1, 'SSI_CONFIRMATION_LETTER', 'TB SSI Letter', 'SSI', ARRAY['application/pdf'], 10485760)",
             TENANT_B,
         )
+        await c.execute(
+            """
+            INSERT INTO resource_scope_projections (
+                tenant_id, resource_type, resource_id, owner_org_id, owner_team_id, owner_queue_id,
+                requester_user_id, legal_entity_id, sensitivity_tier, barrier_tags, status, source_version
+            ) VALUES ($1, 'REQUEST', $2, $3, $4, $5, $6, $3, 'PUBLIC_INTERNAL', '{}', 'OPEN', 1)
+            """,
+            TENANT_B, TB_REQ_ID, TB_ORG_ID, TB_TEAM_ID, TB_QUEUE_ID, str(uid),
+        )
     finally:
         await c.close()
 
@@ -234,6 +267,20 @@ async def seed_tenant_b():
         await c.execute(
             "INSERT INTO idempotency_keys (tenant_id, idempotency_key, actor_user_id, endpoint_key, response_json) VALUES ($1, 'idem-shared-key', $2, 'POST /v1/requests', '{\"tenant\":\"A\"}'::jsonb)",
             TENANT_A, str(uid),
+        )
+        await c.execute(
+            """
+            INSERT INTO service_requests (
+                tenant_id, id, request_number, request_type_code, asset_class_code, title, status, priority,
+                form_schema_version_id, workflow_template_ver_id, requester_user_id, requester_org_id,
+                legal_entity_id, owner_org_id, owner_team_id, owner_queue_id, acceptance_status, payload_jsonb
+            ) VALUES (
+                $1, $2, 'TB-SR-1', 'CM.SSI_UPDATE', 'EQUITIES', 'Tenant B Test Request', 'OPEN', 'NORMAL',
+                $3, $4, $5, $6,
+                $6, $6, $7, $8, 'NONE', '{}'::jsonb
+            )
+            """,
+            TENANT_B, TB_REQ_ID, TB_FORM_ID, TB_WF_ID, str(uid), TB_ORG_ID, TB_TEAM_ID, TB_QUEUE_ID,
         )
     finally:
         await c.close()
@@ -285,7 +332,11 @@ async def main():
         async with httpx.AsyncClient(timeout=10.0) as client:
             tok_resp = await client.post(
                 f"{URLS['identity']}/oauth/token",
-                data={"grant_type": "client_credentials", "client_id": "phase-c-test"},
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": "integration-test",
+                    "client_secret": os.getenv("OIDC_INTEGRATION_CLIENT_SECRET", "dev_integration_secret"),
+                },
             )
             assert_eq(tok_resp.status_code, 200, "service JWT")
             svc_tok = tok_resp.json()["access_token"]
@@ -399,7 +450,15 @@ async def main():
             print("[OK] Workflow isolation verified")
 
             # 6. Document isolation + S3 prefix + upload link binding
-            docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
+            p_items_doc = (await client.get(f"{URLS['identity']}/dev/personas")).json()["items"]
+            ta_mgr_pid = next(
+                (p["persona_id"] for p in p_items_doc if "manager" in p["persona_id"].lower() or "ops_mgr" in p["persona_id"].lower() or "admin" in p["persona_id"].lower()),
+                p_items_doc[0]["persona_id"],
+            )
+            ta_doc_tok = (await client.post(f"{URLS['identity']}/dev/personas/login", json={"personaId": ta_mgr_pid})).json()["access_token"]
+            hdr_a_doc = {"Authorization": f"Bearer {ta_doc_tok}", "X-Tenant-Id": TENANT_A}
+
+            docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a_doc)).json()["items"]
             if created_ta_req_id is not None and not docs_a:
                 created_ta_doc_id = str(uuid.uuid4())
                 c_doc_ta = await pg_conn("document_db")
@@ -409,19 +468,22 @@ async def main():
                         INSERT INTO documents (
                             tenant_id, id, request_id, document_type, file_name, content_type,
                             size_bytes, sha256_hex, object_key, version_number, scan_status,
-                            verification_status, sensitivity_tier, uploaded_by_user_id
+                            verification_status, sensitivity_tier, uploaded_by_user_id,
+                            owner_org_id, owner_team_id, owner_queue_id, requester_user_id, legal_entity_id
                         ) VALUES (
                             $1, $2, $3, 'SSI_CONFIRMATION_LETTER', 'ta-ci-probe.pdf', 'application/pdf',
                             128, $4, $5, 1, 'CLEAN',
-                            'PENDING', 'PUBLIC_INTERNAL', $6
+                            'PENDING', 'PUBLIC_INTERNAL', $6,
+                            $7, $8, $9, $6, $7
                         )
                         """,
                         TENANT_A, created_ta_doc_id, sr_1020_id,
                         "b" * 64, f"{TENANT_A}/{created_ta_doc_id}/v1/ta-ci-probe.pdf", uid,
+                        qa[0]["orgUnitId"], qa[0]["teamId"], qa[0]["id"],
                     )
                 finally:
                     await c_doc_ta.close()
-                docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a)).json()["items"]
+                docs_a = (await client.get(f"{URLS['document']}/v1/documents?requestId={sr_1020_id}", headers=hdr_a_doc)).json()["items"]
             docs_b = (await client.get(f"{URLS['document']}/v1/documents", headers=hdr_b)).json()["items"]
             if created_ta_req_id is None:
                 assert_true(len(docs_a) >= 3, "SR-2026-001020 still has its 3 active docs")
@@ -430,7 +492,7 @@ async def main():
             assert_eq(len(docs_b), 0, "Tenant B sees zero Tenant A docs")
             assert_eq((await client.get(f"{URLS['document']}/v1/documents/{docs_a[0]['id']}", headers=hdr_b)).status_code, 404, "Tenant B cannot read Tenant A doc")
 
-            tb_req_id = str(uuid.uuid4())
+            tb_req_id = TB_REQ_ID
             intent_resp = await client.post(
                 f"{URLS['document']}/v1/documents/upload-intent",
                 headers=hdr_b,
@@ -459,7 +521,7 @@ async def main():
             )
             assert_eq(link_resp.status_code, 201, f"Tenant B upload link: {link_resp.text}")
             tok = link_resp.json()["uploadToken"]
-            insp = await client.get(f"{URLS['document']}/v1/public-upload/{tok}")
+            insp = await client.get(f"{URLS['document']}/v1/public-upload", headers={"X-Upload-Token": tok})
             assert_eq(insp.status_code, 200, "public inspect Tenant B link")
             assert_eq(insp.json()["allowedContentTypes"], ["application/pdf"], "public link uses Tenant B formats only")
             print(f"[OK] Document isolation + S3 prefix ({obj_key}) + tenant-bound upload link verified")
@@ -485,10 +547,18 @@ async def main():
             assert_eq((await client.get(f"{URLS['product']}/v1/products/{ta_prod_id}", headers=hdr_b)).status_code, 404, "Tenant B cannot read Tenant A product")
             print("[OK] Customer & Product isolation verified")
 
-            # 8. Notification isolation
+            # 8. Notification isolation (only Tenant B's own upload-link event may appear, never Tenant A)
             notif_b = (await client.get(f"{URLS['notification']}/v1/notifications", headers=hdr_b)).json()["items"]
-            assert_eq(len(notif_b), 0, "Tenant B sees zero Tenant A notifications")
-            print("[OK] Notification inbox isolation verified")
+            assert_true(
+                all(
+                    x.get("resourceId") == TB_REQ_ID
+                    and x.get("eventType") == "document.upload_link.created.v1"
+                    and x.get("recipientUserId") == SVC_USER_ID
+                    for x in notif_b
+                ),
+                f"Tenant B saw unexpected notification(s): {notif_b!r}",
+            )
+            print(f"[OK] Notification inbox isolation verified ({len(notif_b)} Tenant B event(s), 0 Tenant A)")
 
             # 10. Audit isolation & integrity
             audit_b = (await client.get(f"{URLS['audit']}/v1/audit/events", headers=hdr_b)).json()["items"]
@@ -537,9 +607,9 @@ async def main():
 
             task = asyncio.create_task(_listen())
             await asyncio.sleep(0.5)
-            await r_pub.publish("srt:sse:events", json.dumps({"tenantId": TENANT_B, "title": marker_b}))
+            await r_pub.publish(f"srt:sse:{TENANT_B}:all", json.dumps({"tenantId": TENANT_B, "sensitivityTier": "PUBLIC_INTERNAL", "barrierTags": [], "title": marker_b}))
             await asyncio.sleep(0.3)
-            await r_pub.publish("srt:sse:events", json.dumps({"tenantId": TENANT_A, "title": marker_a}))
+            await r_pub.publish(f"srt:sse:{TENANT_A}:all", json.dumps({"tenantId": TENANT_A, "sensitivityTier": "PUBLIC_INTERNAL", "barrierTags": [], "title": marker_a}))
             await asyncio.wait_for(task, timeout=4.0)
             await r_pub.aclose()
             assert_true(all(marker_b not in m for m in received), "Tenant B SSE message must NEVER reach Tenant A")

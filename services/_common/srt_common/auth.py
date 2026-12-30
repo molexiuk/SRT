@@ -107,17 +107,22 @@ async def require_auth(
     corr_id = getattr(request.state, "correlation_id", str(uuid.uuid4()))
 
     groups = list(claims.get("idp_groups", []))
-    is_svc = claims.get("token_use") == "service" or "SRT_INTERNAL_SERVICE" in groups
-    token_tenant = claims.get("srt_tenant_id") or DEFAULT_TENANT_ID
+    is_svc = claims.get("token_use") == "service"
+    token_tenant_raw = claims.get("srt_tenant_id")
+    if not token_tenant_raw:
+        raise ProblemError(401, "ERR_MISSING_TENANT_CLAIM", "JWT missing required srt_tenant_id claim")
+    token_tenant = _validate_uuid_str(str(token_tenant_raw))
     raw_allowed = claims.get("srt_tenant_ids")
     if isinstance(raw_allowed, list) and raw_allowed:
-        allowed_tenants = [str(t) for t in raw_allowed]
+        allowed_tenants = [str(t) for t in raw_allowed if str(t) != "*"]
     else:
-        allowed_tenants = ["*"] if is_svc else [token_tenant]
+        allowed_tenants = [token_tenant]
+    if not allowed_tenants:
+        raise ProblemError(401, "ERR_MISSING_TENANT_CLAIM", "JWT has no valid tenant scope")
 
     if x_tenant_id and x_tenant_id.strip():
         resolved_tenant = _validate_uuid_str(x_tenant_id)
-        if "*" not in allowed_tenants and resolved_tenant not in allowed_tenants:
+        if resolved_tenant not in allowed_tenants:
             raise ProblemError(
                 403,
                 "ERR_TENANT_ACCESS_DENIED",
@@ -126,16 +131,31 @@ async def require_auth(
     else:
         resolved_tenant = token_tenant
 
+    raw_user_id = claims.get("srt_user_id")
+    if not raw_user_id:
+        raise ProblemError(401, "ERR_MISSING_USER_CLAIM", "JWT missing required srt_user_id claim")
+    try:
+        user_id_str = str(uuid.UUID(str(raw_user_id).strip()))
+    except (ValueError, AttributeError) as exc:
+        raise ProblemError(401, "ERR_INVALID_USER_CLAIM", "JWT srt_user_id must be a valid UUID") from exc
+
+    on_behalf_of: str | None = None
+    if x_act_as_delegator and x_act_as_delegator.strip():
+        try:
+            on_behalf_of = str(uuid.UUID(x_act_as_delegator.strip()))
+        except (ValueError, AttributeError) as exc:
+            raise ProblemError(400, "ERR_INVALID_DELEGATOR", "X-Act-As-Delegator must be a valid UUID") from exc
+
     resolved_traceparent = traceparent or getattr(request.state, "traceparent", None)
     set_telemetry_tenant(resolved_tenant)
 
     return AuthContext(
-        user_id=claims.get("srt_user_id", claims["sub"]),
+        user_id=user_id_str,
         subject=claims["sub"],
         email=claims.get("email", ""),
         name=claims.get("name", ""),
         idp_groups=groups,
-        on_behalf_of_user_id=x_act_as_delegator,
+        on_behalf_of_user_id=on_behalf_of,
         correlation_id=corr_id,
         raw_token=token,
         traceparent=resolved_traceparent,

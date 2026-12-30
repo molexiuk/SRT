@@ -200,7 +200,7 @@ class TestContractsAndSchemas(unittest.TestCase):
 
     def test_openapi_specs_structure_and_refs(self) -> None:
         specs = sorted(OPENAPI_DIR.glob("*.yaml"))
-        self.assertEqual(len(specs), 11, f"Expected 11 OpenAPI specs, found {[s.name for s in specs]}")
+        self.assertEqual(len(specs), 13, f"Expected 13 OpenAPI specs, found {[s.name for s in specs]}")
         for spec_path in specs:
             with self.subTest(spec=spec_path.name):
                 text = spec_path.read_text(encoding="utf-8")

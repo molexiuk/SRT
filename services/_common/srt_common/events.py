@@ -1,8 +1,14 @@
-"""CloudEvents v1.0 builder + Transactional Outbox + RabbitMQ Relay + Idempotent Inbox."""
+"""CloudEvents v1.0 builder + Transactional Outbox enqueue + Idempotent RabbitMQ Consumer.
+
+Outbox relay polling lives in the standalone ``services/outbox-relay`` worker.
+Schema DDL lives exclusively in each owning service's Alembic migrations.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -28,52 +34,53 @@ from .telemetry import (
 
 logger = logging.getLogger(__name__)
 
-_RMQ_RELAY_CONNECTED = False
 _RMQ_CONSUMERS_CONNECTED: dict[str, bool] = {}
-
-
-def get_rmq_state() -> dict[str, Any]:
-    return {
-        "relayConnected": _RMQ_RELAY_CONNECTED,
-        "consumersConnected": dict(_RMQ_CONSUMERS_CONNECTED),
-    }
 
 EXCHANGE_NAME = "srt.events.v1"
 DLX_NAME = "srt.dlx.v1"
 
-OUTBOX_DDL = """
-CREATE TABLE IF NOT EXISTS outbox_events (
-    id                 UUID PRIMARY KEY,
-    event_id           UUID NOT NULL UNIQUE,
-    routing_key        VARCHAR(128) NOT NULL,
-    aggregate_type     VARCHAR(64) NOT NULL,
-    aggregate_id       UUID NOT NULL,
-    aggregate_version  INTEGER NOT NULL,
-    envelope_json      JSONB NOT NULL,
-    status             VARCHAR(20) NOT NULL DEFAULT 'PENDING',
-    attempts           INTEGER NOT NULL DEFAULT 0,
-    last_error         TEXT,
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    published_at       TIMESTAMPTZ
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events (created_at) WHERE status = 'PENDING';
-"""
 
-INBOX_DDL = """
-CREATE TABLE IF NOT EXISTS inbox_processed_events (
-    event_id       UUID PRIMARY KEY,
-    routing_key    VARCHAR(128) NOT NULL,
-    consumer_name  VARCHAR(100) NOT NULL,
-    processed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-"""
+def get_rmq_state() -> dict[str, Any]:
+    return {"consumersConnected": dict(_RMQ_CONSUMERS_CONNECTED)}
 
 
-async def exec_ddl(session: AsyncSession, sql: str) -> None:
-    """Execute a multi-statement DDL script via asyncpg's simple query protocol."""
-    conn = await session.connection()
-    raw = await conn.get_raw_connection()
-    await raw.driver_connection.execute(sql)
+def _get_signing_config() -> tuple[str, str]:
+    kid = os.getenv("EVENTS_SIGNING_KID", "srt-hmac-v1")
+    secret = os.getenv("EVENTS_SIGNING_SECRET", "")
+    if not secret:
+        if os.getenv("APP_ENV", "local").lower() != "local":
+            raise RuntimeError("EVENTS_SIGNING_SECRET must be set when APP_ENV != 'local'")
+        secret = "dev_events_hmac_secret_change_in_prod"
+    return kid, secret
+
+
+def sign_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Compute HMAC-SHA256 over the canonical unsigned envelope fields."""
+    kid, secret = _get_signing_config()
+    unsigned = {k: v for k, v in envelope.items() if k not in ("srtsig", "srtsigkid")}
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    envelope["srtsigkid"] = kid
+    envelope["srtsig"] = sig
+    return envelope
+
+
+def verify_envelope_signature(envelope: dict[str, Any]) -> bool:
+    """Verify HMAC-SHA256 envelope signature (fail closed when EVENTS_SIGNING_REQUIRED=true)."""
+    sig = envelope.get("srtsig")
+    if not isinstance(sig, str) or not sig:
+        return False
+    _, secret = _get_signing_config()
+    unsigned = {k: v for k, v in envelope.items() if k not in ("srtsig", "srtsigkid")}
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _require_tenant_uuid(raw: str | None, context: str) -> str:
+    if not raw or not str(raw).strip():
+        raise ValueError(f"{context}: missing required tenant_id / srttenantid")
+    return str(uuid.UUID(str(raw).strip()))
 
 
 def build_cloudevent(
@@ -92,7 +99,8 @@ def build_cloudevent(
     barrier_tags: list[str] | None = None,
     traceparent: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    resolved_tenant = _require_tenant_uuid(tenant_id, f"build_cloudevent({event_type})")
+    envelope = {
         "specversion": "1.0",
         "id": str(uuid.uuid4()),
         "source": f"urn:srt:{source_service}",
@@ -105,12 +113,13 @@ def build_cloudevent(
         "srtactorid": actor_user_id,
         "srtonbehalfof": on_behalf_of,
         "srtorgid": org_id,
-        "srttenantid": tenant_id or os.getenv("DEFAULT_TENANT_ID", "00000000-0000-4000-9000-000000000001"),
+        "srttenantid": resolved_tenant,
         "srtsensitivity": sensitivity,
         "srtbarriertags": barrier_tags or [],
         "srtaggregateversion": aggregate_version,
         "data": data,
     }
+    return sign_envelope(envelope)
 
 
 async def enqueue_outbox_event(
@@ -121,6 +130,10 @@ async def enqueue_outbox_event(
     aggregate_version: int,
     envelope: dict[str, Any],
 ) -> None:
+    resolved_tenant = _require_tenant_uuid(
+        envelope.get("srttenantid"),
+        f"enqueue_outbox_event({envelope.get('type', 'unknown')})",
+    )
     await session.execute(
         text(
             """
@@ -140,90 +153,10 @@ async def enqueue_outbox_event(
             "aggregate_type": aggregate_type,
             "aggregate_id": aggregate_id,
             "aggregate_version": aggregate_version,
-            "tenant_id": envelope.get("srttenantid") or os.getenv("DEFAULT_TENANT_ID", "00000000-0000-4000-9000-000000000001"),
+            "tenant_id": resolved_tenant,
             "envelope_json": json.dumps(envelope),
         },
     )
-
-
-async def run_outbox_relay(
-    session_factory: async_sessionmaker[AsyncSession],
-    stop_event: asyncio.Event,
-    poll_interval: float = 0.5,
-) -> None:
-    """Background task polling outbox_events with SKIP LOCKED and publisher confirms."""
-    rmq_url = os.getenv("RABBITMQ_URL", "amqp://srt:dev_rmq_password@rabbitmq:5672/")
-    connection = None
-    channel = None
-    exchange = None
-
-    global _RMQ_RELAY_CONNECTED
-    while not stop_event.is_set():
-        try:
-            if connection is None or connection.is_closed:
-                connection = await aio_pika.connect_robust(rmq_url)
-                channel = await connection.channel(publisher_confirms=True)
-                exchange = await channel.declare_exchange(
-                    EXCHANGE_NAME, aio_pika.ExchangeType.TOPIC, durable=True
-                )
-                await channel.declare_exchange(
-                    DLX_NAME, aio_pika.ExchangeType.TOPIC, durable=True
-                )
-                _RMQ_RELAY_CONNECTED = True
-
-            async with session_factory() as session:
-                res = await session.execute(
-                    text(
-                        """
-                        SELECT id, routing_key, envelope_json
-                        FROM outbox_events
-                        WHERE status = 'PENDING'
-                        ORDER BY created_at ASC
-                        LIMIT 50
-                        FOR UPDATE SKIP LOCKED
-                        """
-                    )
-                )
-                rows = res.fetchall()
-                for row_id, routing_key, envelope_json in rows:
-                    body = (
-                        envelope_json
-                        if isinstance(envelope_json, str)
-                        else json.dumps(envelope_json)
-                    ).encode("utf-8")
-                    msg = aio_pika.Message(
-                        body=body,
-                        content_type="application/json",
-                        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                    )
-                    await exchange.publish(msg, routing_key=routing_key)
-                    await session.execute(
-                        text(
-                            "UPDATE outbox_events SET status = 'PUBLISHED', published_at = NOW() WHERE id = :id"
-                        ),
-                        {"id": str(row_id)},
-                    )
-                if rows:
-                    await session.commit()
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            _RMQ_RELAY_CONNECTED = False
-            logger.warning("Outbox relay error (will retry): %s", exc)
-            if connection and not connection.is_closed:
-                await connection.close()
-            connection = None
-            await asyncio.sleep(2.0)
-            continue
-
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
-        except asyncio.TimeoutError:
-            pass
-
-            if connection and not connection.is_closed:
-                await connection.close()
-    _RMQ_RELAY_CONNECTED = False
 
 
 async def run_rmq_consumer(
@@ -235,7 +168,7 @@ async def run_rmq_consumer(
     handler: Callable[[dict[str, Any], AsyncSession], Awaitable[None]],
     stop_event: asyncio.Event,
 ) -> None:
-    """Durable RabbitMQ consumer with idempotent inbox deduplication."""
+    """Durable RabbitMQ consumer with tenant-scoped idempotent inbox deduplication."""
     rmq_url = os.getenv("RABBITMQ_URL", "amqp://srt:dev_rmq_password@rabbitmq:5672/")
     while not stop_event.is_set():
         connection = None
@@ -269,7 +202,20 @@ async def run_rmq_consumer(
                         envelope = json.loads(message.body.decode("utf-8"))
                         event_id = envelope["id"]
                         routing_key = message.routing_key or envelope.get("type", "unknown")
-                        tenant_id = envelope.get("srttenantid") or os.getenv("DEFAULT_TENANT_ID", "00000000-0000-4000-9000-000000000001")
+                        tenant_id = _require_tenant_uuid(
+                            envelope.get("srttenantid"),
+                            f"run_rmq_consumer({consumer_name}:{routing_key})",
+                        )
+                        require_sig = os.getenv("EVENTS_SIGNING_REQUIRED", "true").lower() == "true"
+                        if require_sig and not verify_envelope_signature(envelope):
+                            raise ValueError(
+                                f"Invalid or missing CloudEvent signature for event {event_id} ({routing_key})"
+                            )
+                        hdr_tid = (message.headers or {}).get("srt_tenant_id")
+                        if hdr_tid is not None and str(hdr_tid) != tenant_id:
+                            raise ValueError(
+                                f"AMQP header srt_tenant_id ({hdr_tid}) mismatches envelope ({tenant_id})"
+                            )
                         corr_id = envelope.get("srtcorrelationid") or ""
                         trace_id, parent_span_id, span_id, flags, span_tp = parse_or_create_traceparent(
                             envelope.get("srttraceparent")
@@ -290,7 +236,7 @@ async def run_rmq_consumer(
                                         """
                                         INSERT INTO inbox_processed_events (event_id, routing_key, consumer_name, tenant_id)
                                         VALUES (:event_id, :routing_key, :consumer_name, CAST(:tenant_id AS UUID))
-                                        ON CONFLICT (event_id) DO NOTHING
+                                        ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING
                                         RETURNING event_id
                                         """
                                     ),

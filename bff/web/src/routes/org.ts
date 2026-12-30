@@ -2,7 +2,7 @@
 import type { FastifyInstance } from "fastify";
 import { URLS } from "../config.js";
 import { downstream } from "../lib/http.js";
-import { requirePermission, requireSession } from "../lib/session.js";
+import { requireSession } from "../lib/session.js";
 
 export async function orgRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Querystring: { search?: string; includeInactive?: string } }>("/api/v1/admin/org/queues", async (req, reply) => {
@@ -151,7 +151,6 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { id: string } }>("/api/v1/admin/org/users/:id/profile", async (req, reply) => {
     const sess = await requireSession(req, reply);
     if (!sess) return;
-    if (!(await requirePermission(reply, sess, "entitlement:org:manage"))) return;
     const r = await downstream(`${URLS.entitlement}/v1/users/${encodeURIComponent(req.params.id)}/profile`, sess);
     return reply.code(r.status).send(r.body);
   });
@@ -159,7 +158,6 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/v1/admin/org/authz/check", async (req, reply) => {
     const sess = await requireSession(req, reply, true);
     if (!sess) return;
-    if (!(await requirePermission(reply, sess, "entitlement:org:manage"))) return;
     const r = await downstream(`${URLS.entitlement}/v1/authz/check`, sess, { method: "POST", body: JSON.stringify(req.body) });
     return reply.code(r.status).send(r.body);
   });
@@ -255,6 +253,17 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     const sess = await requireSession(req, reply, true);
     if (!sess) return;
     const r = await downstream(`${URLS.entitlement}/v1/barrier-clearances/${encodeURIComponent(req.params.id)}/revoke`, sess, { method: "POST" });
+    return reply.code(r.status).send(r.body);
+  });
+
+  app.get<{ Querystring: { q?: string; limit?: string } }>("/api/v1/admin/org/sensitivity-tiers/lookup", async (req, reply) => {
+    const sess = await requireSession(req, reply);
+    if (!sess) return;
+    const qs = new URLSearchParams();
+    if (req.query.q) qs.set("q", req.query.q);
+    if (req.query.limit) qs.set("limit", req.query.limit);
+    const s = qs.toString();
+    const r = await downstream(`${URLS.entitlement}/v1/sensitivity-tiers/lookup${s ? `?${s}` : ""}`, sess);
     return reply.code(r.status).send(r.body);
   });
 }

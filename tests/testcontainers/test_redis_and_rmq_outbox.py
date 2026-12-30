@@ -74,6 +74,13 @@ async def test_cloudevent_outbox_rmq_and_idempotent_inbox(pg_info: dict, rmq_url
                 envelope=env,
             )
             await sess.commit()
+            sig = (
+                await sess.execute(
+                    text("SELECT tenant_id FROM outbox_tenant_signals WHERE tenant_id = CAST(:tid AS UUID)"),
+                    {"tid": TENANT_B},
+                )
+            ).scalar()
+            assert str(sig) == TENANT_B
 
         # Publish & consume via real RabbitMQ topic exchange
         conn = await aio_pika.connect_robust(rmq_url)
@@ -100,7 +107,7 @@ async def test_cloudevent_outbox_rmq_and_idempotent_inbox(pg_info: dict, rmq_url
                     text(
                         "INSERT INTO inbox_processed_events (event_id, routing_key, consumer_name, tenant_id) "
                         "VALUES (:eid, :rk, 'tc-consumer', CAST(:tid AS UUID)) "
-                        "ON CONFLICT (event_id) DO NOTHING RETURNING event_id"
+                        "ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING RETURNING event_id"
                     ),
                     {"eid": env["id"], "rk": env["type"], "tid": TENANT_B},
                 )
@@ -110,7 +117,7 @@ async def test_cloudevent_outbox_rmq_and_idempotent_inbox(pg_info: dict, rmq_url
                     text(
                         "INSERT INTO inbox_processed_events (event_id, routing_key, consumer_name, tenant_id) "
                         "VALUES (:eid, :rk, 'tc-consumer', CAST(:tid AS UUID)) "
-                        "ON CONFLICT (event_id) DO NOTHING RETURNING event_id"
+                        "ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING RETURNING event_id"
                     ),
                     {"eid": env["id"], "rk": env["type"], "tid": TENANT_B},
                 )

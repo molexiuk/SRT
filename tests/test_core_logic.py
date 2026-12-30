@@ -10,8 +10,9 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "services" / "_common"))
+sys.path.insert(0, str(ROOT / "services" / "rules-engine-service" / "service"))
 
-from srt_common.ast_eval import eval_predicate, evaluate_form_rules, validate_payload_against_schema  # noqa: E402
+from app.engine import eval_predicate, evaluate_form_rules, validate_payload_against_schema  # noqa: E402
 
 EXAMPLES = ROOT / "contracts" / "schemas" / "examples"
 
@@ -183,6 +184,24 @@ class TestTelemetryTraceContext(unittest.TestCase):
         finally:
             mod.reset_telemetry_context(tokens)
         self.assertIsNone(mod.get_current_traceparent())
+
+    def test_security_redaction_and_metric_escaping(self) -> None:
+        from srt_common import telemetry as mod
+
+        self.assertIn("\\r", mod._esc("line1\r\nline2"))
+        self.assertIn("\\n", mod._esc("line1\r\nline2"))
+        self.assertNotIn("\r", mod._esc("a\rb"))
+
+        try:
+            from types import SimpleNamespace
+            from srt_common.errors import _safe_correlation_id, _safe_instance
+        except ImportError:
+            return
+        fake_req = SimpleNamespace(scope={"route": SimpleNamespace(path="/v1/requests/{request_id}")})
+        self.assertEqual(_safe_instance(fake_req), "/v1/requests/{request_id}")
+        self.assertEqual(_safe_instance(SimpleNamespace(scope={})), "UNMATCHED")
+        self.assertEqual(_safe_correlation_id("req-123_abc.1"), "req-123_abc.1")
+        self.assertNotEqual(_safe_correlation_id("bad\r\ninjected header"), "bad\r\ninjected header")
 
 
 if __name__ == "__main__":

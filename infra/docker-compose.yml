@@ -14,31 +14,147 @@ x-python-common-env: &python-env
   AUDIT_URL: http://audit-service:8108
   CUSTOMER_URL: http://customer-service:8109
   PRODUCT_URL: http://product-service:8110
+  RULES_ENGINE_URL: http://rules-engine-service:8112
   RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+  EVENTS_SIGNING_SECRET: ${EVENTS_SIGNING_SECRET:-dev_events_hmac_secret_change_in_prod}
+  EVENTS_SIGNING_REQUIRED: ${EVENTS_SIGNING_REQUIRED:-true}
   REDIS_URL: redis://redis:6379/0
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   PYTHONPATH: /app:/common
 
+x-hardened-runtime: &hardened-runtime
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+
+x-postgres-base: &postgres-base
+  image: postgres:16-alpine
+  command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+  environment:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: dev_postgres_password
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres"]
+    interval: 5s
+    timeout: 5s
+    retries: 15
+  networks: [internal_net, admin_net]
+
+x-outbox-relay-base: &outbox-relay-base
+  <<: *hardened-runtime
+  image: srt-platform-outbox-relay:latest
+  build:
+    context: ..
+    dockerfile: services/outbox-relay/service/Dockerfile
+  depends_on:
+    rabbitmq: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/relay.heartbeat') < 20"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+  networks: [internal_net]
+
 services:
   # ---------------------------------------------------------------------------
-  # Infrastructure Tier
+  # Dedicated Per-Service PostgreSQL 16 Databases
   # ---------------------------------------------------------------------------
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: dev_postgres_password
+  postgres-identity:
+    <<: *postgres-base
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - pg_identity_data:/var/lib/postgresql/data
+      - ../services/identity-auth-service/db/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "127.0.0.1:5432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 15
-    networks: [internal_net, edge_net]
+      - "127.0.0.1:5433:5432"
+
+  postgres-entitlement:
+    <<: *postgres-base
+    volumes:
+      - pg_entitlement_data:/var/lib/postgresql/data
+      - ../services/org-entitlement-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5434:5432"
+
+  postgres-catalog:
+    <<: *postgres-base
+    volumes:
+      - pg_catalog_data:/var/lib/postgresql/data
+      - ../services/catalog-config-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5435:5432"
+
+  postgres-request:
+    <<: *postgres-base
+    volumes:
+      - pg_request_data:/var/lib/postgresql/data
+      - ../services/request-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5436:5432"
+
+  postgres-workflow:
+    <<: *postgres-base
+    volumes:
+      - pg_workflow_data:/var/lib/postgresql/data
+      - ../services/workflow-task-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5437:5432"
+
+  postgres-document:
+    <<: *postgres-base
+    volumes:
+      - pg_document_data:/var/lib/postgresql/data
+      - ../services/document-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5438:5432"
+
+  postgres-notification:
+    <<: *postgres-base
+    volumes:
+      - pg_notification_data:/var/lib/postgresql/data
+      - ../services/notification-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5439:5432"
+
+  postgres-audit:
+    <<: *postgres-base
+    volumes:
+      - pg_audit_data:/var/lib/postgresql/data
+      - ../services/audit-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5440:5432"
+
+  postgres-customer:
+    <<: *postgres-base
+    volumes:
+      - pg_customer_data:/var/lib/postgresql/data
+      - ../services/customer-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5441:5432"
+
+  postgres-product:
+    <<: *postgres-base
+    volumes:
+      - pg_product_data:/var/lib/postgresql/data
+      - ../services/product-service/db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5442:5432"
+
+  postgres-temporal:
+    <<: *postgres-base
+    volumes:
+      - pg_temporal_data:/var/lib/postgresql/data
+      - ./postgres/init-per-service/temporal:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5443:5432"
+
+  # ---------------------------------------------------------------------------
+  # Shared Messaging, Cache, Object Storage, and Workflow Engine
+  # ---------------------------------------------------------------------------
 
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
@@ -46,13 +162,13 @@ services:
       RABBITMQ_DEFAULT_USER: srt
       RABBITMQ_DEFAULT_PASS: dev_rmq_password
     ports:
-      - "15672:15672"
+      - "127.0.0.1:15672:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
       timeout: 5s
       retries: 12
-    networks: [internal_net, edge_net]
+    networks: [internal_net, admin_net]
 
   redis:
     image: redis:7-alpine
@@ -71,8 +187,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin_dev_secret
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -80,7 +196,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-    networks: [internal_net, edge_net]
+    networks: [internal_net, admin_net]
 
   minio-init:
     # Drop-in community-maintained mc fork (minio/mc removed from Docker Hub)
@@ -98,13 +214,13 @@ services:
   temporal:
     image: temporalio/auto-setup:1.26.2
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-temporal: { condition: service_healthy }
     environment:
       DB: postgres12
       DB_PORT: 5432
       POSTGRES_USER: svc_temporal
       POSTGRES_PWD: dev_temporal_pw
-      POSTGRES_SEEDS: postgres
+      POSTGRES_SEEDS: postgres-temporal
       SKIP_DB_CREATE: "true"
     healthcheck:
       test: ["CMD-SHELL", "temporal operator cluster health --address $$(hostname -i | awk '{print $$1}'):7233"]
@@ -122,42 +238,49 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_CORS_ORIGINS: http://localhost:8088
     ports:
-      - "8233:8080"
-    networks: [internal_net, edge_net]
+      - "127.0.0.1:8233:8080"
+    networks: [internal_net, admin_net]
 
   # ---------------------------------------------------------------------------
   # Python / FastAPI Microservices (Internal Network Only)
   # ---------------------------------------------------------------------------
   identity-auth-service:
+    <<: *hardened-runtime
     image: srt-platform-identity-auth-service:latest
     build:
       context: ..
-      dockerfile: services/identity-auth-service/Dockerfile
+      dockerfile: services/identity-auth-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: identity-auth-service
-      DATABASE_URL: postgresql+asyncpg://svc_identity:dev_identity_pw@postgres:5432/identity_db
+      DATABASE_URL: postgresql+asyncpg://svc_identity:dev_identity_pw@postgres-identity:5432/identity_db
+      OIDC_BFF_CLIENT_SECRET: dev_bff_secret_change_in_prod
+      OIDC_ENTITLEMENT_ADMIN_CLIENT_SECRET: dev_ent_admin_secret_change_in_prod
+      OIDC_DOCUMENT_ADMIN_CLIENT_SECRET: dev_doc_admin_secret_change_in_prod
+      OIDC_WORKFLOW_CLIENT_SECRET: dev_workflow_svc_secret
+      OIDC_INTEGRATION_CLIENT_SECRET: dev_integration_secret
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-identity: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health/ready', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 20s
-    networks: [internal_net]
+    networks: [internal_net, entitlement_admin_net, document_admin_net]
 
   org-entitlement-service:
+    <<: *hardened-runtime
     image: srt-platform-org-entitlement-service:latest
     build:
       context: ..
-      dockerfile: services/org-entitlement-service/Dockerfile
+      dockerfile: services/org-entitlement-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: org-entitlement-service
-      DATABASE_URL: postgresql+asyncpg://svc_entitlement:dev_entitlement_pw@postgres:5432/entitlement_db
+      DATABASE_URL: postgresql+asyncpg://svc_entitlement:dev_entitlement_pw@postgres-entitlement:5432/entitlement_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-entitlement: { condition: service_healthy }
       redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       identity-auth-service: { condition: service_started }
@@ -167,22 +290,25 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
-    networks: [internal_net]
+    networks: [internal_net, entitlement_admin_net]
 
   catalog-config-service:
+    <<: *hardened-runtime
     image: srt-platform-catalog-config-service:latest
     build:
       context: ..
-      dockerfile: services/catalog-config-service/Dockerfile
+      dockerfile: services/catalog-config-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: catalog-config-service
-      DATABASE_URL: postgresql+asyncpg://svc_catalog:dev_catalog_pw@postgres:5432/catalog_db
+      DATABASE_URL: postgresql+asyncpg://svc_catalog:dev_catalog_pw@postgres-catalog:5432/catalog_db
       CONTRACTS_EXAMPLES_DIR: /contracts/schemas/examples
+      ENABLE_SINGLE_USER_CATALOG_PUBLISH: "true"
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-catalog: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       org-entitlement-service: { condition: service_started }
+      rules-engine-service: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8103/health/ready', timeout=3)"]
       interval: 15s
@@ -192,18 +318,20 @@ services:
     networks: [internal_net]
 
   request-service:
+    <<: *hardened-runtime
     image: srt-platform-request-service:latest
     build:
       context: ..
-      dockerfile: services/request-service/Dockerfile
+      dockerfile: services/request-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: request-service
-      DATABASE_URL: postgresql+asyncpg://svc_request:dev_request_pw@postgres:5432/request_db
+      DATABASE_URL: postgresql+asyncpg://svc_request:dev_request_pw@postgres-request:5432/request_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-request: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       org-entitlement-service: { condition: service_started }
+      rules-engine-service: { condition: service_started }
       catalog-config-service: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8104/health/ready', timeout=3)"]
@@ -214,23 +342,27 @@ services:
     networks: [internal_net]
 
   workflow-task-service:
+    <<: *hardened-runtime
     image: srt-platform-workflow-task-service:latest
     build:
       context: ..
-      dockerfile: services/workflow-task-service/Dockerfile
+      dockerfile: services/workflow-task-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: workflow-task-service
-      DATABASE_URL: postgresql+asyncpg://svc_workflow:dev_workflow_pw@postgres:5432/workflow_db
+      DATABASE_URL: postgresql+asyncpg://svc_workflow:dev_workflow_pw@postgres-workflow:5432/workflow_db
+      OIDC_CLIENT_ID: workflow-task-service
+      OIDC_CLIENT_SECRET: dev_workflow_svc_secret
       TEMPORAL_HOST: temporal:7233
       TEMPORAL_NAMESPACE: default
       TEMPORAL_TASK_QUEUE: srt-workflow-tasks
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-workflow: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       temporal: { condition: service_healthy }
       org-entitlement-service: { condition: service_started }
       catalog-config-service: { condition: service_started }
+      rules-engine-service: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8105/health/ready', timeout=3)"]
       interval: 15s
@@ -240,14 +372,15 @@ services:
     networks: [internal_net]
 
   document-service:
+    <<: *hardened-runtime
     image: srt-platform-document-service:latest
     build:
       context: ..
-      dockerfile: services/document-service/Dockerfile
+      dockerfile: services/document-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: document-service
-      DATABASE_URL: postgresql+asyncpg://svc_document:dev_document_pw@postgres:5432/document_db
+      DATABASE_URL: postgresql+asyncpg://svc_document:dev_document_pw@postgres-document:5432/document_db
       MINIO_ENDPOINT: minio:9000
       MINIO_PUBLIC_ENDPOINT: http://localhost:9000
       MINIO_ACCESS_KEY: minioadmin
@@ -255,7 +388,7 @@ services:
       MINIO_BUCKET: srt-documents
       PUBLIC_APP_BASE_URL: http://localhost:8088
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-document: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       minio-init: { condition: service_completed_successfully }
       org-entitlement-service: { condition: service_started }
@@ -265,19 +398,20 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
-    networks: [internal_net]
+    networks: [internal_net, public_intake_net, document_admin_net]
 
   notification-service:
+    <<: *hardened-runtime
     image: srt-platform-notification-service:latest
     build:
       context: ..
-      dockerfile: services/notification-service/Dockerfile
+      dockerfile: services/notification-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: notification-service
-      DATABASE_URL: postgresql+asyncpg://svc_notification:dev_notification_pw@postgres:5432/notification_db
+      DATABASE_URL: postgresql+asyncpg://svc_notification:dev_notification_pw@postgres-notification:5432/notification_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-notification: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       redis: { condition: service_healthy }
     healthcheck:
@@ -289,16 +423,17 @@ services:
     networks: [internal_net]
 
   audit-service:
+    <<: *hardened-runtime
     image: srt-platform-audit-service:latest
     build:
       context: ..
-      dockerfile: services/audit-service/Dockerfile
+      dockerfile: services/audit-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: audit-service
-      DATABASE_URL: postgresql+asyncpg://svc_audit:dev_audit_pw@postgres:5432/audit_db
+      DATABASE_URL: postgresql+asyncpg://svc_audit:dev_audit_pw@postgres-audit:5432/audit_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-audit: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8108/health/ready', timeout=3)"]
@@ -309,18 +444,20 @@ services:
     networks: [internal_net]
 
   customer-service:
+    <<: *hardened-runtime
     image: srt-platform-customer-service:latest
     build:
       context: ..
-      dockerfile: services/customer-service/Dockerfile
+      dockerfile: services/customer-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: customer-service
-      DATABASE_URL: postgresql+asyncpg://svc_customer:dev_customer_pw@postgres:5432/customer_db
+      DATABASE_URL: postgresql+asyncpg://svc_customer:dev_customer_pw@postgres-customer:5432/customer_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-customer: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       org-entitlement-service: { condition: service_started }
+      rules-engine-service: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8109/health/ready', timeout=3)"]
       interval: 15s
@@ -330,18 +467,20 @@ services:
     networks: [internal_net]
 
   product-service:
+    <<: *hardened-runtime
     image: srt-platform-product-service:latest
     build:
       context: ..
-      dockerfile: services/product-service/Dockerfile
+      dockerfile: services/product-service/service/Dockerfile
     environment:
       <<: *python-env
       SERVICE_NAME: product-service
-      DATABASE_URL: postgresql+asyncpg://svc_product:dev_product_pw@postgres:5432/product_db
+      DATABASE_URL: postgresql+asyncpg://svc_product:dev_product_pw@postgres-product:5432/product_db
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres-product: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       org-entitlement-service: { condition: service_started }
+      rules-engine-service: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8110/health/ready', timeout=3)"]
       interval: 15s
@@ -350,10 +489,112 @@ services:
       start_period: 20s
     networks: [internal_net]
 
+  rules-engine-service:
+    <<: *hardened-runtime
+    image: srt-platform-rules-engine-service:latest
+    build:
+      context: ..
+      dockerfile: services/rules-engine-service/service/Dockerfile
+    environment:
+      <<: *python-env
+      SERVICE_NAME: rules-engine-service
+    depends_on:
+      identity-auth-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8112/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks: [internal_net]
+
+  # ---------------------------------------------------------------------------
+  # Standalone Per-Service Outbox Relay Workers (1 DB credential per instance)
+  # ---------------------------------------------------------------------------
+  outbox-relay-entitlement:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-entitlement: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      org-entitlement-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: org-entitlement-service
+      DATABASE_URL: postgresql+asyncpg://svc_entitlement:dev_entitlement_pw@postgres-entitlement:5432/entitlement_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-catalog:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-catalog: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      catalog-config-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: catalog-config-service
+      DATABASE_URL: postgresql+asyncpg://svc_catalog:dev_catalog_pw@postgres-catalog:5432/catalog_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-request:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-request: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      request-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: request-service
+      DATABASE_URL: postgresql+asyncpg://svc_request:dev_request_pw@postgres-request:5432/request_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-workflow:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-workflow: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      workflow-task-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: workflow-task-service
+      DATABASE_URL: postgresql+asyncpg://svc_workflow:dev_workflow_pw@postgres-workflow:5432/workflow_db
+      OIDC_CLIENT_ID: workflow-task-service
+      OIDC_CLIENT_SECRET: dev_workflow_svc_secret
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-document:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-document: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      document-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: document-service
+      DATABASE_URL: postgresql+asyncpg://svc_document:dev_document_pw@postgres-document:5432/document_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-customer:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-customer: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      customer-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: customer-service
+      DATABASE_URL: postgresql+asyncpg://svc_customer:dev_customer_pw@postgres-customer:5432/customer_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
+  outbox-relay-product:
+    <<: *outbox-relay-base
+    depends_on:
+      postgres-product: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      product-service: { condition: service_healthy }
+    environment:
+      SERVICE_NAME: product-service
+      DATABASE_URL: postgresql+asyncpg://svc_product:dev_product_pw@postgres-product:5432/product_db
+      RABBITMQ_URL: amqp://srt:dev_rmq_password@rabbitmq:5672/
+
   # ---------------------------------------------------------------------------
   # BFF (Node.js / TypeScript) + React SPA + Edge Gateway
   # ---------------------------------------------------------------------------
   bff-web:
+    <<: *hardened-runtime
     image: srt-platform-bff-web:latest
     build:
       context: ../bff/web
@@ -361,6 +602,8 @@ services:
     environment:
       NODE_ENV: production
       APP_ENV: local
+      ENABLE_DEV_AUTH: "true"
+      TRUST_PROXY: "1"
       PORT: "8080"
       REDIS_URL: redis://redis:6379/0
       IDENTITY_URL: http://identity-auth-service:8101
@@ -398,11 +641,128 @@ services:
       start_period: 15s
     networks: [edge_net, internal_net]
 
+  bff-public-intake:
+    <<: *hardened-runtime
+    image: srt-platform-bff-public-intake:latest
+    build:
+      context: ../bff/public-intake
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: "8090"
+      DOCUMENT_URL: http://document-service:8106
+      CORS_ALLOWED_ORIGINS: http://localhost:8088,http://127.0.0.1:8088
+    depends_on:
+      document-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [edge_net, public_intake_net]
+
+  bff-org-entitlement-admin:
+    <<: *hardened-runtime
+    image: srt-platform-bff-org-entitlement-admin:latest
+    build:
+      context: ../services/org-entitlement-service/bff
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_ENV: local
+      ENABLE_DEV_AUTH: "true"
+      TRUST_PROXY: "1"
+      PORT: "8092"
+      IDENTITY_URL: http://identity-auth-service:8101
+      ENTITLEMENT_URL: http://org-entitlement-service:8102
+      OIDC_CLIENT_ID: org-entitlement-admin
+      OIDC_CLIENT_SECRET: dev_ent_admin_secret_change_in_prod
+      COOKIE_SECURE: "false"
+      COOKIE_PATH: /
+    depends_on:
+      identity-auth-service: { condition: service_started }
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8092/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [edge_net, entitlement_admin_net]
+
+  org-entitlement-admin-ui:
+    image: srt-platform-org-entitlement-admin-ui:latest
+    build:
+      context: ../services/org-entitlement-service/frontend
+      dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8092:8082"
+    depends_on:
+      - bff-org-entitlement-admin
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [edge_net]
+
+  bff-document-admin:
+    <<: *hardened-runtime
+    image: srt-platform-bff-document-admin:latest
+    build:
+      context: ../services/document-service/bff
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_ENV: local
+      ENABLE_DEV_AUTH: "true"
+      TRUST_PROXY: "1"
+      PORT: "8094"
+      IDENTITY_URL: http://identity-auth-service:8101
+      DOCUMENT_URL: http://document-service:8106
+      OIDC_CLIENT_ID: document-admin
+      OIDC_CLIENT_SECRET: dev_doc_admin_secret_change_in_prod
+      COOKIE_SECURE: "false"
+      COOKIE_PATH: /
+    depends_on:
+      identity-auth-service: { condition: service_started }
+      document-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8094/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [edge_net, document_admin_net]
+
+  document-admin-ui:
+    image: srt-platform-document-admin-ui:latest
+    build:
+      context: ../services/document-service/frontend
+      dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8094:8084"
+    depends_on:
+      - bff-document-admin
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8084/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [edge_net]
+
   web-spa:
     image: srt-platform-web-spa:latest
     build:
       context: ../frontend/web
       dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
       interval: 15s
@@ -412,12 +772,19 @@ services:
 
   gateway:
     image: nginx:1.27-alpine
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
       - "8088:80"
     depends_on:
       - bff-web
+      - bff-public-intake
+      - bff-org-entitlement-admin
+      - org-entitlement-admin-ui
+      - bff-document-admin
+      - document-admin-ui
       - web-spa
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/healthz"]
@@ -428,25 +795,64 @@ services:
 
   # ---------------------------------------------------------------------------
   # Optional Observability Profile (enable with --profile observability
-  # and OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318)
+  # and OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318)
   # ---------------------------------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    profiles: ["observability"]
+    security_opt:
+      - no-new-privileges:true
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:13133:13133"
+    depends_on:
+      - jaeger
+    networks: [internal_net, admin_net]
+
   jaeger:
     image: jaegertracing/all-in-one:1.62.0
     profiles: ["observability"]
+    security_opt:
+      - no-new-privileges:true
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
       - "127.0.0.1:16686:16686"
-      - "127.0.0.1:4318:4318"
-    networks: [internal_net, edge_net]
+    networks: [internal_net, admin_net]
 
 volumes:
-  postgres_data:
+  pg_identity_data:
+  pg_entitlement_data:
+  pg_catalog_data:
+  pg_request_data:
+  pg_workflow_data:
+  pg_document_data:
+  pg_notification_data:
+  pg_audit_data:
+  pg_customer_data:
+  pg_product_data:
+  pg_temporal_data:
   minio_data:
 
 networks:
   edge_net:
     driver: bridge
+  admin_net:
+    driver: bridge
   internal_net:
+    driver: bridge
+    internal: true
+  public_intake_net:
+    driver: bridge
+    internal: true
+  entitlement_admin_net:
+    driver: bridge
+    internal: true
+  document_admin_net:
     driver: bridge
     internal: true

@@ -4,6 +4,10 @@ export function setCsrfToken(token: string) {
   csrfToken = token;
 }
 
+export function getCsrfToken(): string {
+  return csrfToken;
+}
+
 export async function sha256Hex(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buf);
@@ -28,7 +32,14 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   });
   if (resp.status === 204) return undefined as T;
   const text = await resp.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { detail: text };
+    }
+  }
   if (!resp.ok) {
     let msg = `Request failed (${resp.status})`;
     if (typeof data?.detail === "string" && data.detail.trim()) {

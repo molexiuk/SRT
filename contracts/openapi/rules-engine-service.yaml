@@ -1,0 +1,159 @@
+openapi: 3.1.0
+info:
+  title: SRT Rules Engine Service API
+  version: 1.0.0
+  description: Stateless declarative JSON AST rule and RE2-bounded form validation engine.
+servers:
+  - url: http://rules-engine-service:8112
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service, version]
+      properties:
+        status: { type: string }
+        service: { type: string }
+        version: { type: string }
+    RuleError:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string }
+        message: { type: string }
+paths:
+  /health/live:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /health/ready:
+    get:
+      summary: Readiness probe
+      security: []
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /v1/rules/evaluate:
+    post:
+      summary: Evaluate a single declarative AST predicate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                predicate: { type: [object, 'null'] }
+                data: { type: object }
+      responses:
+        '200':
+          description: Evaluation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matched]
+                properties:
+                  matched: { type: boolean }
+        '400': { description: Invalid or unsafe rule }
+        '401': { description: Unauthorized }
+  /v1/rules/evaluate-batch:
+    post:
+      summary: Evaluate a batch of declarative AST predicates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      predicate: { type: [object, 'null'] }
+                      data: { type: object }
+      responses:
+        '200':
+          description: Batch evaluation results
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items: { type: boolean }
+        '400': { description: Invalid or unsafe rule }
+        '401': { description: Unauthorized }
+  /v1/rules/evaluate-form:
+    post:
+      summary: Evaluate dynamic form rules and validate payload against schema
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [schemaDocument, payload]
+              properties:
+                schemaDocument: { type: object }
+                payload: { type: object }
+                mode: { type: string, default: SUBMIT }
+      responses:
+        '200':
+          description: Form validation and derived state
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: Invalid or unsafe rule }
+        '401': { description: Unauthorized }
+  /v1/rules/validate:
+    post:
+      summary: Validate AST predicates and RE2-safe regex patterns
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                predicates:
+                  type: array
+                  items: { type: object }
+                patterns:
+                  type: array
+                  items: { type: object }
+      responses:
+        '200':
+          description: Structural and regex safety validation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [valid, errors]
+                properties:
+                  valid: { type: boolean }
+                  errors:
+                    type: array
+                    items: { $ref: '#/components/schemas/RuleError' }
+                  usingRe2: { type: boolean }
+        '401': { description: Unauthorized }

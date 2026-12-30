@@ -48,7 +48,7 @@ class EntitlementClient:
                 )
         except httpx.HTTPError as exc:
             # Fail-closed on PDP outage
-            raise ProblemError(503, "ERR_PDP_UNAVAILABLE", "Entitlement service unavailable", str(exc)) from exc
+            raise ProblemError(503, "ERR_PDP_UNAVAILABLE", "Entitlement service unavailable") from exc
 
         if resp.status_code != 200:
             raise ProblemError(503, "ERR_PDP_ERROR", f"PDP returned HTTP {resp.status_code}")
@@ -56,7 +56,7 @@ class EntitlementClient:
         decision = resp.json()
         if not decision.get("allowed", False):
             code = decision.get("decisionCode", "ERR_DEFAULT_DENY")
-            if anti_enumeration_404 and code == "ERR_BARRIER_RESTRICTED":
+            if anti_enumeration_404 and decision.get("maskAsNotFound"):
                 raise ProblemError(404, "ERR_RESOURCE_NOT_FOUND", "Resource not found")
             raise ProblemError(403, code, "Access denied", f"Missing permission or scope for {permission}")
         return decision
@@ -78,7 +78,7 @@ class EntitlementClient:
                     headers=self._headers(ctx),
                 )
         except httpx.HTTPError as exc:
-            raise ProblemError(503, "ERR_PDP_UNAVAILABLE", "Entitlement service unavailable", str(exc)) from exc
+            raise ProblemError(503, "ERR_PDP_UNAVAILABLE", "Entitlement service unavailable") from exc
         if resp.status_code != 200:
             raise ProblemError(503, "ERR_PDP_ERROR", f"PDP query-scope returned HTTP {resp.status_code}")
         return resp.json()
@@ -96,12 +96,15 @@ class EntitlementClient:
             "resourceBarrierTags": barrier_tags,
             "sensitivityTier": sensitivity_tier,
         }
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            resp = await client.post(
-                f"{self.base_url}/v1/authz/target-queue-compatibility",
-                json=payload,
-                headers=self._headers(ctx),
-            )
+        try:
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                resp = await client.post(
+                    f"{self.base_url}/v1/authz/target-queue-compatibility",
+                    json=payload,
+                    headers=self._headers(ctx),
+                )
+        except httpx.HTTPError as exc:
+            raise ProblemError(503, "ERR_PDP_UNAVAILABLE", "Entitlement service unavailable") from exc
         if resp.status_code != 200:
             raise ProblemError(503, "ERR_PDP_ERROR", f"Target queue validation failed ({resp.status_code})")
         return resp.json()

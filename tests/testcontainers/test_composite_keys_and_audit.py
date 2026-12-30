@@ -119,3 +119,81 @@ async def test_audit_per_tenant_chain_and_append_only_triggers(pg_info: dict) ->
                 )
     finally:
         await ac.close()
+
+
+async def test_entitlement_and_customer_composite_tenant_fks(pg_info: dict) -> None:
+    """Composite (tenant_id, ...) FKs reject cross-tenant team_memberships and customer_accounts rows."""
+    ec = await open_pg(pg_info, user="svc_entitlement", pw="dev_entitlement_pw", db="entitlement_db")
+    try:
+        org_a, org_b = str(uuid.uuid4()), str(uuid.uuid4())
+        team_a = str(uuid.uuid4())
+        user_id = str(uuid.uuid4())
+        async with ec.transaction():
+            await ec.execute(
+                "INSERT INTO tenants (id, code, name, status) VALUES ($1, $2, 'FK Tenant A', 'ACTIVE') ON CONFLICT (id) DO NOTHING",
+                TENANT_A, f"FK_A_{uuid.uuid4().hex[:6]}",
+            )
+            await ec.execute(
+                "INSERT INTO tenants (id, code, name, status) VALUES ($1, $2, 'FK Tenant B', 'ACTIVE') ON CONFLICT (id) DO NOTHING",
+                TENANT_B, f"FK_B_{uuid.uuid4().hex[:6]}",
+            )
+            await ec.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
+            await ec.execute(
+                "INSERT INTO org_units (tenant_id, id, code, name, node_type, legal_entity_id) "
+                "VALUES ($1, $2, $3, 'Org A', 'LEGAL_ENTITY', $2)",
+                TENANT_A, org_a, f"ORG_A_{uuid.uuid4().hex[:6]}",
+            )
+            await ec.execute(
+                "INSERT INTO teams (tenant_id, id, code, name, org_unit_id) VALUES ($1, $2, $3, 'Team A', $4)",
+                TENANT_A, team_a, f"TM_A_{uuid.uuid4().hex[:6]}", org_a,
+            )
+            await ec.execute(
+                "INSERT INTO users (id, external_subject, employee_id, email, display_name, primary_org_unit_id, policy_epoch, active) "
+                "VALUES ($1, $2, $3, $4, 'FK User', $5, 1, TRUE)",
+                user_id, f"fk_ext_{uuid.uuid4().hex[:8]}", f"FK-{uuid.uuid4().hex[:6]}",
+                f"fk-{uuid.uuid4().hex[:6]}@internal.srt", org_a,
+            )
+
+        async with ec.transaction():
+            await ec.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
+            await ec.execute(
+                "INSERT INTO org_units (tenant_id, id, code, name, node_type, legal_entity_id) "
+                "VALUES ($1, $2, $3, 'Org B', 'LEGAL_ENTITY', $2)",
+                TENANT_B, org_b, f"ORG_B_{uuid.uuid4().hex[:6]}",
+            )
+            await ec.execute(
+                "INSERT INTO tenant_memberships (tenant_id, user_id, primary_org_unit_id, policy_epoch, active) "
+                "VALUES ($1, $2, $3, 1, TRUE)",
+                TENANT_B, user_id, org_b,
+            )
+
+        with pytest.raises(asyncpg.ForeignKeyViolationError):
+            async with ec.transaction():
+                await ec.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
+                await ec.execute(
+                    "INSERT INTO team_memberships (tenant_id, team_id, user_id, member_role) VALUES ($1, $2, $3, 'MEMBER')",
+                    TENANT_B, team_a, user_id,
+                )
+    finally:
+        await ec.close()
+
+    cc = await open_pg(pg_info, user="svc_customer", pw="dev_customer_pw", db="customer_db")
+    try:
+        cust_a = str(uuid.uuid4())
+        async with cc.transaction():
+            await cc.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_A)
+            await cc.execute(
+                "INSERT INTO customers (tenant_id, id, customer_code, customer_kind, display_name) "
+                "VALUES ($1, $2, $3, 'INSTITUTION', 'FK Only A Corp')",
+                TENANT_A, cust_a, f"FK_CUST_{uuid.uuid4().hex[:6]}",
+            )
+        with pytest.raises(asyncpg.ForeignKeyViolationError):
+            async with cc.transaction():
+                await cc.execute("SELECT set_config('app.current_tenant_id', $1, true)", TENANT_B)
+                await cc.execute(
+                    "INSERT INTO customer_accounts (tenant_id, id, account_code, customer_id, account_name, account_type) "
+                    "VALUES ($1, $2, $3, $4, 'Cross-tenant Acct', 'CUSTODY')",
+                    TENANT_B, str(uuid.uuid4()), f"FK_ACCT_{uuid.uuid4().hex[:6]}", cust_a,
+                )
+    finally:
+        await cc.close()

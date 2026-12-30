@@ -1,0 +1,122 @@
+# Standalone vertical-slice deployment for org-entitlement-service.
+# Includes its own Postgres DB, Redis cache, FastAPI PDP service, outbox relay,
+# zero-dependency BFF, and standalone/Web-Component Admin UI.
+# Point OIDC_ISSUER / OIDC_JWKS_URL / IDENTITY_URL / RABBITMQ_URL at your IdP & broker.
+name: srt-org-entitlement
+
+x-hardened: &hardened
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+
+services:
+  postgres-entitlement:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${ENTITLEMENT_PG_ADMIN_PASSWORD:-dev_postgres_password}
+    volumes:
+      - pg_entitlement_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks: [ent_internal]
+
+  redis-entitlement:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [ent_internal]
+
+  org-entitlement-service:
+    <<: *hardened
+    build:
+      context: ../..
+      dockerfile: services/org-entitlement-service/service/Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      SERVICE_NAME: org-entitlement-service
+      DATABASE_URL: postgresql+asyncpg://svc_entitlement:${ENTITLEMENT_DB_PASSWORD:-dev_entitlement_pw}@postgres-entitlement:5432/entitlement_db
+      REDIS_URL: redis://redis-entitlement:6379/0
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://srt:dev_rmq_password@rabbitmq:5672/}
+      OIDC_ISSUER: ${OIDC_ISSUER:-http://identity-auth-service:8101}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-http://identity-auth-service:8101/oauth/jwks.json}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-srt-platform}
+      PYTHONPATH: /app:/common
+    depends_on:
+      postgres-entitlement: { condition: service_healthy }
+      redis-entitlement: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8102/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [ent_internal, ent_admin_net]
+
+  bff-org-entitlement-admin:
+    <<: *hardened
+    build:
+      context: ./bff
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_ENV: ${APP_ENV:-local}
+      ENABLE_DEV_AUTH: ${ENABLE_DEV_AUTH:-true}
+      TRUST_PROXY: "1"
+      PORT: "8092"
+      IDENTITY_URL: ${IDENTITY_URL:-http://identity-auth-service:8101}
+      ENTITLEMENT_URL: http://org-entitlement-service:8102
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-org-entitlement-admin}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-dev_ent_admin_secret_change_in_prod}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_PATH: /
+    depends_on:
+      org-entitlement-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8092/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [ent_admin_net]
+
+  org-entitlement-admin-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8092:8082"
+    depends_on:
+      - bff-org-entitlement-admin
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [ent_admin_net]
+
+volumes:
+  pg_entitlement_data:
+
+networks:
+  ent_internal:
+    driver: bridge
+    internal: true
+  ent_admin_net:
+    driver: bridge

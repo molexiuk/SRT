@@ -1,8 +1,9 @@
 /** Catalog, intake bundles, federated lookups, forms, workflows, routing, SLA, and calendars. */
 import type { FastifyInstance } from "fastify";
 import { URLS } from "../config.js";
-import { downstream } from "../lib/http.js";
+import { downstream, problem } from "../lib/http.js";
 import { requireSession } from "../lib/session.js";
+import { isSafePathSegment, requireSafeSegment } from "../lib/validation.js";
 
 export async function catalogRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/v1/catalog/request-types", async (req, reply) => {
@@ -15,10 +16,14 @@ export async function catalogRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { code: string } }>("/api/v1/catalog/request-types/:code/intake-bundle", async (req, reply) => {
     const sess = await requireSession(req, reply);
     if (!sess) return;
-    const rt = await downstream(`${URLS.catalog}/v1/request-types/${req.params.code}`, sess);
+    if (!requireSafeSegment(reply, req.params.code, "requestTypeCode")) return;
+    const rt = await downstream(`${URLS.catalog}/v1/request-types/${encodeURIComponent(req.params.code)}`, sess);
     if (rt.status !== 200) return reply.code(rt.status).send(rt.body);
+    if (!isSafePathSegment(rt.body?.activeFormVersionId)) {
+      return problem(reply, 502, "ERR_UPSTREAM_INVALID", "Invalid active form version");
+    }
     const [schema, legalEntities] = await Promise.all([
-      downstream(`${URLS.catalog}/v1/form-schemas/${rt.body.activeFormVersionId}`, sess),
+      downstream(`${URLS.catalog}/v1/form-schemas/${encodeURIComponent(rt.body.activeFormVersionId)}`, sess),
       downstream(`${URLS.catalog}/v1/lookups/legal_entities`, sess),
     ]);
     return reply.send({
@@ -35,11 +40,12 @@ export async function catalogRoutes(app: FastifyInstance): Promise<void> {
     async (req, reply) => {
       const sess = await requireSession(req, reply);
       if (!sess) return;
+      if (!requireSafeSegment(reply, req.params.sourceKey, "sourceKey")) return;
       const qs = new URLSearchParams();
       if (req.query.q) qs.set("q", req.query.q);
       if (req.query.customerCode) qs.set("customerCode", req.query.customerCode);
       if (req.query.limit) qs.set("limit", req.query.limit);
-      const r = await downstream(`${URLS.catalog}/v1/lookups/${req.params.sourceKey}?${qs.toString()}`, sess);
+      const r = await downstream(`${URLS.catalog}/v1/lookups/${encodeURIComponent(req.params.sourceKey)}?${qs.toString()}`, sess);
       return reply.code(r.status).send(r.body);
     },
   );

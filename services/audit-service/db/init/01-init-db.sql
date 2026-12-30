@@ -1,0 +1,3 @@
+CREATE USER svc_audit WITH PASSWORD 'dev_audit_pw';
+CREATE DATABASE audit_db OWNER svc_audit;
+REVOKE ALL ON DATABASE audit_db FROM PUBLIC;

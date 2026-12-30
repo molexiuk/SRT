@@ -14,6 +14,7 @@ interface PromptInfo {
 }
 
 export const ClientUploadPage: React.FC<{ token: string }> = ({ token }) => {
+  const [uploadToken] = useState(token);
   const [info, setInfo] = useState<PromptInfo | null>(null);
   const [error, setError] = useState("");
   const [docType, setDocType] = useState("");
@@ -22,13 +23,22 @@ export const ClientUploadPage: React.FC<{ token: string }> = ({ token }) => {
   const [doneMsg, setDoneMsg] = useState("");
 
   useEffect(() => {
-    apiFetch<PromptInfo>(`/public-upload/${encodeURIComponent(token)}`)
+    if (window.location.hash) {
+      window.history.replaceState(null, "", "/upload");
+    }
+    if (!uploadToken) {
+      setError("Missing or invalid upload link token.");
+      return;
+    }
+    apiFetch<PromptInfo>("/public-upload", {
+      headers: { "X-Upload-Token": uploadToken },
+    })
       .then((res) => {
         setInfo(res);
         setDocType(res.allowedDocumentTypes[0] ?? "");
       })
       .catch((e) => setError(e.message));
-  }, [token]);
+  }, [uploadToken]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,27 +51,46 @@ export const ClientUploadPage: React.FC<{ token: string }> = ({ token }) => {
     setError("");
     try {
       const hash = await sha256Hex(file);
-      const intent = await apiFetch<{ documentId: string; uploadUrl: string; requiredHeaders: Record<string, string> }>(
-        `/public-upload/${encodeURIComponent(token)}/intent`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            documentType: docType,
-            fileName: file.name,
-            contentType: file.type || "",
-            sizeBytes: file.size,
-            sha256Hex: hash,
-          }),
-        },
-      );
-      const putResp = await fetch(intent.uploadUrl, {
-        method: "PUT",
-        headers: intent.requiredHeaders,
-        body: file,
-      });
-      if (!putResp.ok) throw new Error("Direct storage upload failed.");
-      const complete = await apiFetch<{ message: string }>(`/public-upload/${encodeURIComponent(token)}/complete`, {
+      const intent = await apiFetch<{
+        documentId: string;
+        uploadMethod?: string;
+        uploadUrl: string;
+        formFields?: Record<string, string>;
+        requiredHeaders?: Record<string, string>;
+      }>("/public-upload/intent", {
         method: "POST",
+        headers: { "X-Upload-Token": uploadToken },
+        body: JSON.stringify({
+          documentType: docType,
+          fileName: file.name,
+          contentType: file.type || "",
+          sizeBytes: file.size,
+          sha256Hex: hash,
+        }),
+      });
+      const parsedUrl = new URL(intent.uploadUrl, window.location.origin);
+      if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+        throw new Error("Unsupported upload URL scheme.");
+      }
+      let uploadResp: Response;
+      if (intent.uploadMethod === "POST" && intent.formFields) {
+        const form = new FormData();
+        for (const [k, v] of Object.entries(intent.formFields)) {
+          form.append(k, v);
+        }
+        form.append("file", file);
+        uploadResp = await fetch(parsedUrl.toString(), { method: "POST", body: form });
+      } else {
+        uploadResp = await fetch(parsedUrl.toString(), {
+          method: "PUT",
+          headers: intent.requiredHeaders,
+          body: file,
+        });
+      }
+      if (!uploadResp.ok) throw new Error("Direct storage upload failed.");
+      const complete = await apiFetch<{ message: string }>("/public-upload/complete", {
+        method: "POST",
+        headers: { "X-Upload-Token": uploadToken },
         body: JSON.stringify({ documentId: intent.documentId }),
       });
       setDoneMsg(complete.message);

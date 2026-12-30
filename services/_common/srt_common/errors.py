@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 import uuid
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .telemetry import (
@@ -20,6 +23,23 @@ from .telemetry import (
     set_telemetry_context,
     should_emit_http_span,
 )
+
+logger = logging.getLogger(__name__)
+_CORR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _safe_correlation_id(raw: str | None) -> str:
+    if raw:
+        candidate = raw.strip()
+        if _CORR_ID_RE.fullmatch(candidate):
+            return candidate
+    return str(uuid.uuid4())
+
+
+def _safe_instance(request: Request) -> str:
+    route_obj = request.scope.get("route")
+    route_path = getattr(route_obj, "path", None)
+    return str(route_path) if route_path else "UNMATCHED"
 
 
 class ProblemError(Exception):
@@ -44,7 +64,7 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
 
     @app.middleware("http")
     async def correlation_middleware(request: Request, call_next):
-        corr_id = request.headers.get("X-Correlation-Id") or str(uuid.uuid4())
+        corr_id = _safe_correlation_id(request.headers.get("X-Correlation-Id"))
         trace_id, parent_span_id, span_id, flags, span_tp = parse_or_create_traceparent(
             request.headers.get("traceparent")
         )
@@ -69,7 +89,7 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
             response.headers["X-Trace-Id"] = trace_id
             return response
         except Exception as exc:
-            err_msg = str(exc)
+            err_msg = type(exc).__name__
             raise
         finally:
             duration_s = time.perf_counter() - start_mono
@@ -90,7 +110,7 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
                     attributes={
                         "http.request.method": request.method,
                         "http.route": route_path,
-                        "url.path": request.url.path,
+                        "url.path": route_path,
                         "http.response.status_code": status_code,
                         "srt.correlation_id": corr_id,
                         "srt.tenant_id": get_current_tenant_id(),
@@ -103,6 +123,9 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
     @app.exception_handler(ProblemError)
     async def handle_problem_error(request: Request, exc: ProblemError):
         corr_id = getattr(request.state, "correlation_id", str(uuid.uuid4()))
+        detail = exc.detail if exc.status < 500 else ""
+        if exc.status >= 500 and exc.detail:
+            logger.warning("[%s] %s (%s): %s", corr_id, exc.code, exc.status, exc.detail)
         return JSONResponse(
             status_code=exc.status,
             media_type="application/problem+json",
@@ -110,8 +133,8 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
                 "type": f"https://srt.bank.example/errors/{exc.code}",
                 "title": exc.title,
                 "status": exc.status,
-                "detail": exc.detail,
-                "instance": str(request.url.path),
+                "detail": detail,
+                "instance": _safe_instance(request),
                 "code": exc.code,
                 "correlationId": corr_id,
                 "errors": exc.errors,
@@ -121,16 +144,64 @@ def register_problem_handlers(app: FastAPI, service_name: str) -> None:
     @app.exception_handler(HTTPException)
     async def handle_http_exception(request: Request, exc: HTTPException):
         corr_id = getattr(request.state, "correlation_id", str(uuid.uuid4()))
+        detail = str(exc.detail) if exc.status_code < 500 else "Internal server error"
+        if exc.status_code >= 500:
+            logger.warning("[%s] HTTP %s: %s", corr_id, exc.status_code, exc.detail)
         return JSONResponse(
             status_code=exc.status_code,
             media_type="application/problem+json",
             content={
                 "type": f"https://srt.bank.example/errors/HTTP_{exc.status_code}",
-                "title": str(exc.detail),
+                "title": detail,
                 "status": exc.status_code,
-                "detail": str(exc.detail),
-                "instance": str(request.url.path),
+                "detail": detail,
+                "instance": _safe_instance(request),
                 "code": f"HTTP_{exc.status_code}",
+                "correlationId": corr_id,
+                "errors": [],
+            },
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError):
+        corr_id = getattr(request.state, "correlation_id", str(uuid.uuid4()))
+        safe_errors = [
+            {
+                "field": ".".join(str(p) for p in err.get("loc", []) if p != "body"),
+                "type": str(err.get("type", "validation_error")),
+                "message": str(err.get("msg", "Invalid value")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            media_type="application/problem+json",
+            content={
+                "type": "https://srt.bank.example/errors/ERR_VALIDATION_FAILED",
+                "title": "Request validation failed",
+                "status": 422,
+                "detail": "One or more request parameters failed validation.",
+                "instance": _safe_instance(request),
+                "code": "ERR_VALIDATION_FAILED",
+                "correlationId": corr_id,
+                "errors": safe_errors,
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception):
+        corr_id = getattr(request.state, "correlation_id", str(uuid.uuid4()))
+        logger.exception("[%s] Unhandled error on %s %s", corr_id, request.method, _safe_instance(request))
+        return JSONResponse(
+            status_code=500,
+            media_type="application/problem+json",
+            content={
+                "type": "https://srt.bank.example/errors/ERR_INTERNAL_SERVER",
+                "title": "Internal server error",
+                "status": 500,
+                "detail": "",
+                "instance": _safe_instance(request),
+                "code": "ERR_INTERNAL_SERVER",
                 "correlationId": corr_id,
                 "errors": [],
             },

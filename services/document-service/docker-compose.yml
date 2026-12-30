@@ -1,0 +1,149 @@
+# Standalone vertical-slice deployment for document-service.
+# Includes its own Postgres DB, MinIO-compatible object store (pgsty/silo),
+# FastAPI document governance service, zero-dependency BFF, and standalone/WC Admin UI.
+# Point OIDC_ISSUER / OIDC_JWKS_URL / IDENTITY_URL / ENTITLEMENT_URL / RABBITMQ_URL at your platform services.
+name: srt-document-service
+
+x-hardened: &hardened
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+
+services:
+  postgres-document:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DOCUMENT_PG_ADMIN_PASSWORD:-dev_postgres_password}
+    volumes:
+      - pg_document_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5437:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks: [doc_internal]
+
+  minio:
+    image: pgsty/silo:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin_dev_secret}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [doc_internal]
+
+  minio-init:
+    image: pgsty/mc:latest
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${MINIO_ACCESS_KEY:-minioadmin} ${MINIO_SECRET_KEY:-minioadmin_dev_secret} &&
+      mc mb --ignore-existing local/${MINIO_BUCKET:-srt-documents} &&
+      mc anonymous set none local/${MINIO_BUCKET:-srt-documents}
+      "
+    networks: [doc_internal]
+
+  document-service:
+    <<: *hardened
+    build:
+      context: ../..
+      dockerfile: services/document-service/service/Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      SERVICE_NAME: document-service
+      DATABASE_URL: postgresql+asyncpg://svc_document:${DOCUMENT_DB_PASSWORD:-dev_document_pw}@postgres-document:5432/document_db
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://srt:dev_rmq_password@rabbitmq:5672/}
+      OIDC_ISSUER: ${OIDC_ISSUER:-http://identity-auth-service:8101}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-http://identity-auth-service:8101/oauth/jwks.json}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-srt-platform}
+      ENTITLEMENT_URL: ${ENTITLEMENT_URL:-http://org-entitlement-service:8102}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin_dev_secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-srt-documents}
+      PUBLIC_APP_BASE_URL: ${PUBLIC_APP_BASE_URL:-http://localhost:8094}
+      PYTHONPATH: /app:/common
+    depends_on:
+      postgres-document: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8106/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [doc_internal, doc_admin_net]
+
+  bff-document-admin:
+    <<: *hardened
+    build:
+      context: ./bff
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_ENV: ${APP_ENV:-local}
+      ENABLE_DEV_AUTH: ${ENABLE_DEV_AUTH:-true}
+      TRUST_PROXY: "1"
+      PORT: "8094"
+      IDENTITY_URL: ${IDENTITY_URL:-http://identity-auth-service:8101}
+      DOCUMENT_URL: http://document-service:8106
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-document-admin}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-dev_doc_admin_secret_change_in_prod}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_PATH: /
+    depends_on:
+      document-service: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8094/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [doc_admin_net]
+
+  document-admin-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8094:8084"
+    depends_on:
+      - bff-document-admin
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8084/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [doc_admin_net]
+
+volumes:
+  pg_document_data:
+  minio_data:
+
+networks:
+  doc_internal:
+    driver: bridge
+    internal: true
+  doc_admin_net:
+    driver: bridge

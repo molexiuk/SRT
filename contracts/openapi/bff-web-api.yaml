@@ -563,26 +563,6 @@ paths:
                 recipientHint: { type: string }
       responses:
         "201": { description: One-time upload URL returned once }
-  /public-upload/{token}:
-    get:
-      tags: [Documents]
-      summary: Public capability-token prompt for one-time client document upload (no session cookie)
-      security: []
-      parameters:
-        - { name: token, in: path, required: true, schema: { type: string } }
-      responses:
-        "200": { description: Minimal upload prompt }
-        "410": { description: "Expired, consumed, or revoked" }
-  /public-upload/{token}/upload:
-    post:
-      tags: [Documents]
-      summary: Initialize & complete capability-scoped external upload
-      security: []
-      parameters:
-        - { name: token, in: path, required: true, schema: { type: string } }
-      responses:
-        "201": { description: Upload intent returned }
-        "410": { description: "Expired, consumed, or revoked" }
 
   /notifications:
     get:

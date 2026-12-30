@@ -55,6 +55,8 @@
       "items": { "type": "string" }
     },
     "srtaggregateversion": { "type": "integer", "minimum": 1 },
+    "srtsigkid": { "type": ["string", "null"] },
+    "srtsig": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
     "data": {
       "type": "object",
       "description": "Thin domain payload — avoid embedding raw PII or MNPI documents."

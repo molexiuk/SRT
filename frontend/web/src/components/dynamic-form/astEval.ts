@@ -1,7 +1,12 @@
 /**
- * Safe declarative JSON AST evaluator — mirrors services/_common/srt_common/ast_eval.py.
+ * Safe, bounded declarative JSON AST evaluator — mirrors services/rules-engine-service/app/engine.py.
  * Never uses eval() or Function().
  */
+const MAX_AST_DEPTH = 16;
+const MAX_AST_NODES = 128;
+const MAX_REGEX_LENGTH = 256;
+const MAX_REGEX_INPUT_LENGTH = 4096;
+
 export interface AstPredicate {
   all?: AstPredicate[];
   any?: AstPredicate[];
@@ -39,11 +44,19 @@ export interface FormSchema {
   documentRequirements?: { documentType: string; label: string; description?: string; required: boolean; when?: AstPredicate; verificationChecklist?: { checkKey: string; label: string }[] }[];
 }
 
-export function evalPredicate(pred: AstPredicate | undefined, data: Record<string, unknown>): boolean {
+export function evalPredicate(
+  pred: AstPredicate | undefined,
+  data: Record<string, unknown>,
+  depth = 0,
+  budget: { nodes: number } = { nodes: 0 },
+): boolean {
   if (!pred) return true;
-  if (pred.all) return pred.all.every((p) => evalPredicate(p, data));
-  if (pred.any) return pred.any.some((p) => evalPredicate(p, data));
-  if (pred.not) return !evalPredicate(pred.not, data);
+  budget.nodes += 1;
+  if (depth > MAX_AST_DEPTH || budget.nodes > MAX_AST_NODES) return false;
+
+  if (pred.all) return Array.isArray(pred.all) && pred.all.every((p) => evalPredicate(p, data, depth + 1, budget));
+  if (pred.any) return Array.isArray(pred.any) && pred.any.some((p) => evalPredicate(p, data, depth + 1, budget));
+  if (pred.not) return !evalPredicate(pred.not, data, depth + 1, budget);
   if (!pred.field || !pred.op) return true;
 
   const actual = data[pred.field];
@@ -76,8 +89,16 @@ export function evalPredicate(pred: AstPredicate | undefined, data: Record<strin
       if (pred.op === "lt") return a < b;
       return a <= b;
     }
-    case "matches":
-      return typeof expected === "string" && actual != null && new RegExp(expected).test(String(actual));
+    case "matches": {
+      if (typeof expected !== "string" || expected.length > MAX_REGEX_LENGTH || actual == null) return false;
+      const text = String(actual);
+      if (text.length > MAX_REGEX_INPUT_LENGTH) return false;
+      try {
+        return new RegExp(expected).test(text);
+      } catch {
+        return false;
+      }
+    }
     default:
       return false;
   }

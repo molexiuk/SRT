@@ -9,7 +9,22 @@ import crypto from "node:crypto";
 import type { FastifyInstance } from "fastify";
 
 const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-.*)?$/i;
+const CORR_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SKIP_SPAN_PATHS = new Set(["/health/live", "/health/ready", "/metrics"]);
+
+function safeCorrelationId(raw?: string | string[]): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  if (first) {
+    const trimmed = first.trim();
+    if (CORR_ID_RE.test(trimmed)) return trimmed;
+  }
+  return crypto.randomUUID();
+}
+
+function safeErrorSummary(err: unknown): string {
+  if (err instanceof Error) return err.name || "Error";
+  return "RequestError";
+}
 const HISTOGRAM_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
 const SERVICE_NAME = process.env.SERVICE_NAME ?? "bff-web";
@@ -221,14 +236,12 @@ export function startClientSpan(targetUrl: string, method: string): {
   const parent = getCurrentTrace();
   const child = parseOrCreateTraceparent(parent?.traceparent);
   const startNs = nowUnixNano();
-  let pathname = targetUrl;
   let host = "";
   try {
     const parsed = new URL(targetUrl);
-    pathname = parsed.pathname;
     host = parsed.host;
   } catch {
-    // keep raw target
+    // keep empty host
   }
   return {
     traceparent: child.traceparent,
@@ -245,12 +258,11 @@ export function startClientSpan(targetUrl: string, method: string): {
         attributes: {
           "http.request.method": method.toUpperCase(),
           "server.address": host,
-          "url.path": pathname,
           "http.response.status_code": statusCode,
           "srt.correlation_id": parent?.correlationId,
         },
         error: Boolean(err) || statusCode >= 500,
-        errorMessage: err ? String(err) : undefined,
+        errorMessage: err ? safeErrorSummary(err) : undefined,
       });
     },
   };
@@ -269,7 +281,7 @@ function recordHttpRequest(method: string, route: string, statusCode: number, du
 }
 
 function esc(val: string): string {
-  return val.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/"/g, '\\"');
+  return val.replace(/\\/g, "\\\\").replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/"/g, '\\"');
 }
 
 export function renderPrometheusMetrics(): string {
@@ -322,8 +334,7 @@ export function installBffTelemetry(app: FastifyInstance): void {
   }
 
   app.addHook("onRequest", (req, reply, done) => {
-    const corrHeader = req.headers["x-correlation-id"];
-    const correlationId = (Array.isArray(corrHeader) ? corrHeader[0] : corrHeader) || crypto.randomUUID();
+    const correlationId = safeCorrelationId(req.headers["x-correlation-id"]);
     const tp = parseOrCreateTraceparent(req.headers["traceparent"]);
     const ctx: TraceContext = {
       ...tp,
@@ -359,7 +370,7 @@ export function installBffTelemetry(app: FastifyInstance): void {
         attributes: {
           "http.request.method": req.method,
           "http.route": route,
-          "url.path": rawPath,
+          "url.path": route,
           "http.response.status_code": statusCode,
           "srt.correlation_id": ctx.correlationId,
         },
